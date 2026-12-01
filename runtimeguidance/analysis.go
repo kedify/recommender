@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	Metric  = "kedify_insights_runtime_sample"
-	Version = "runtime-guidance/v1"
-	Window  = 15 * time.Minute
-	maxGap  = 90 * time.Second
+	Metric      = "kedify_insights_runtime_sample"
+	Version     = "runtime-guidance/v1"
+	Window      = 15 * time.Minute
+	maxGap      = 90 * time.Second
+	QueryWindow = Window + maxGap
 )
 
 // Scope describes current Kubernetes inventory in one cluster. A Pod running
@@ -41,22 +42,30 @@ type Series struct {
 
 // Reading describes one input stream in the selected container lifetime.
 // Coverage is time between consecutive samples no more than 90 seconds apart.
+type UtilizationDistribution struct {
+	Median      float64 `json:"median"`
+	P95         float64 `json:"p95"`
+	IdleSamples int     `json:"idleSamples"`
+}
+
 type Reading struct {
-	Buckets  [15]*float64 `json:"buckets"` // Per-minute maxima, oldest first; nil for a gap.
-	Signal   string       `json:"signal"`
-	Source   string       `json:"source"`
-	Origin   string       `json:"origin"`
-	PodUID   string       `json:"podUID"`
-	Device   string       `json:"device,omitempty"`
-	Profile  string       `json:"profile,omitempty"`
-	Unit     string       `json:"unit"`
-	Min      float64      `json:"min"`
-	Max      float64      `json:"max"`
-	Last     float64      `json:"last"`
-	FirstAt  int64        `json:"firstAt"`
-	LastAt   int64        `json:"lastAt"`
-	Coverage float64      `json:"coverage"`
-	Samples  int          `json:"samples"`
+	Gap         bool                     `json:"interrupted,omitempty"`
+	Utilization *UtilizationDistribution `json:"utilization,omitempty"`
+	Buckets     [15]*float64             `json:"buckets"` // Per-minute maxima, oldest first; nil for a gap.
+	Signal      string                   `json:"signal"`
+	Source      string                   `json:"source"`
+	Origin      string                   `json:"origin"`
+	PodUID      string                   `json:"podUID"`
+	Device      string                   `json:"device,omitempty"`
+	Profile     string                   `json:"profile,omitempty"`
+	Unit        string                   `json:"unit"`
+	Min         float64                  `json:"min"`
+	Max         float64                  `json:"max"`
+	Last        float64                  `json:"last"`
+	FirstAt     int64                    `json:"firstAt"`
+	LastAt      int64                    `json:"lastAt"`
+	Coverage    float64                  `json:"coverage"`
+	Samples     int                      `json:"samples"`
 }
 type Finding struct {
 	Resource      string    `json:"resource"`
@@ -88,6 +97,8 @@ var fields = map[string]definition{
 	"nonheap_used":           {"jvm", "jvm-exporter", "measured", "bytes"},
 	"direct_used":            {"jvm", "jvm-exporter", "measured", "bytes"},
 	"gc_fraction":            {"jvm", "jvm-exporter", "derived", "ratio"},
+	"container_working_set":  {"jvm", "cgroup", "derived", "bytes"},
+	"representative_peak":    {"gpu", "verified-history", "measured", "requests/s"},
 	"container_used":         {"jvm", "cgroup", "measured", "bytes"},
 	"container_limit":        {"jvm", "cgroup", "configured", "bytes"},
 }
@@ -121,7 +132,7 @@ func Analyze(scope Scope, input []Series) []Finding {
 		if _, ok := groups[group]; !ok {
 			groups[group] = nil
 		}
-		if s.Signal == "single_device_capacity" && (s.WorkloadUID != t.WorkloadUID || s.Revision != t.Release || s.Profile != "A100-SXM4-80GB") {
+		if (s.Signal == "single_device_capacity" || s.Signal == "representative_peak") && (s.WorkloadUID != t.WorkloadUID || s.Revision != t.Release || s.Profile != "A100-SXM4-80GB") {
 			invalid[group] = true
 			continue
 		}
@@ -169,9 +180,14 @@ func Analyze(scope Scope, input []Series) []Finding {
 			return strings.Compare(a.PodUID+"/"+a.Signal+"/"+a.Device, b.PodUID+"/"+b.Signal+"/"+b.Device)
 		})
 		f := Finding{Resource: group, State: "held", At: scope.At, Readings: rows}
-		ready := scope.Complete && len(scope.CurrentPods) == 1 && !invalid[group]
-		if !ready {
-			f.Missing = append(f.Missing, "complete, unambiguous single-Pod inventory and sources")
+		if !scope.Complete {
+			f.Missing = append(f.Missing, "fresh, complete revision inventory")
+		}
+		if len(scope.CurrentPods) != 1 {
+			f.Missing = append(f.Missing, "one current worker for a numeric change")
+		}
+		if invalid[group] {
+			f.Missing = append(f.Missing, "valid, uniquely attributed input streams")
 		}
 		if group == "jvm" {
 			for _, start := range scope.CurrentPods {
@@ -199,26 +215,42 @@ func summarize(at, start int64, s Series, d definition) (Reading, float64, bool)
 	cutoff := max(start, at-Window.Milliseconds())
 	covered := int64(0)
 	integral := 0.0
+	var utilization []float64
+	idle := 0
+	var previous analysis.Sample
 	for _, p := range s.Values {
-		if p.Timestamp < cutoff || p.Timestamp > at {
+		if p.Timestamp < max(start, cutoff-maxGap.Milliseconds()) || p.Timestamp > at {
 			continue
 		}
 		if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) || p.Value < 0 || (s.Signal == "utilization" && p.Value > 100) || (s.Signal == "gc_fraction" && p.Value > 1) || (s.Signal == "allocation" && math.Trunc(p.Value) != p.Value) {
 			return r, 0, false
 		}
+		if previous.Timestamp > 0 && p.Timestamp <= previous.Timestamp {
+			return r, 0, false
+		}
+		if p.Timestamp < cutoff {
+			previous = p
+			continue
+		}
+		if previous.Timestamp > 0 {
+			gap := p.Timestamp - previous.Timestamp
+			if gap <= maxGap.Milliseconds() {
+				span := p.Timestamp - max(cutoff, previous.Timestamp)
+				covered += span
+				integral += previous.Value * float64(span)
+				// An allocation change straddling the boundary cannot prove a stable count.
+				if s.Signal == "allocation" && previous.Timestamp < cutoff && previous.Value != p.Value {
+					r.Gap = true
+				}
+			} else if previous.Timestamp >= cutoff {
+				r.Gap = true
+			}
+		}
+		previous = p
 		if r.Samples == 0 {
 			r.Min = p.Value
 			r.Max = p.Value
 			r.FirstAt = p.Timestamp
-		} else {
-			gap := p.Timestamp - r.LastAt
-			if gap <= 0 {
-				return r, 0, false
-			}
-			if gap <= maxGap.Milliseconds() {
-				covered += gap
-				integral += r.Last * float64(gap)
-			}
 		}
 		r.Min = min(r.Min, p.Value)
 		r.Max = max(r.Max, p.Value)
@@ -230,6 +262,17 @@ func summarize(at, start int64, s Series, d definition) (Reading, float64, bool)
 			r.Buckets[bucket] = &value
 		}
 		r.Samples++
+		if s.Signal == "utilization" {
+			utilization = append(utilization, p.Value)
+			if p.Value == 0 {
+				idle++
+			}
+		}
+	}
+	if len(utilization) > 0 {
+		slices.Sort(utilization)
+		// Nearest-rank sample percentiles. Idle is a count of zero-valued samples.
+		r.Utilization = &UtilizationDistribution{Median: utilization[(len(utilization)-1)/2], P95: utilization[(95*len(utilization)+99)/100-1], IdleSamples: idle}
 	}
 	r.Coverage = float64(covered) / float64(Window.Milliseconds())
 	return r, integral, r.Samples > 0
@@ -240,7 +283,7 @@ func require(f *Finding, signal, device string) Reading {
 		if r.Signal != signal || r.Device != device {
 			continue
 		}
-		if r.Coverage < 0.90 || f.At-r.LastAt > maxGap.Milliseconds() || slices.Contains(r.Buckets[:], nil) {
+		if r.Coverage < 0.90 || f.At-r.LastAt > maxGap.Milliseconds() || r.Gap {
 			f.Missing = append(f.Missing, "recent 15-minute coverage for "+signal)
 		}
 		return r

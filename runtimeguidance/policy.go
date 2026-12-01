@@ -26,18 +26,26 @@ func evaluateJVM(f *Finding, specLimit float64) {
 	}
 	gc := require(f, "gc_fraction", "")
 	resident := require(f, "container_used", "")
+	var working Reading
+	for _, r := range f.Readings {
+		if r.Signal == "container_working_set" {
+			working = require(f, r.Signal, "")
+			break
+		}
+	}
 	limit := require(f, "container_limit", "")
 	f.Summary = "Hold JVM changes until runtime and container measurements cover steady state"
 	if len(f.Missing) > 0 {
 		return
 	}
-	if ceiling.Min <= 0 || ceiling.Min != ceiling.Max || (limit.Last != specLimit && limit.Last != math.Floor(specLimit/4096)*4096) || limit.Min <= 0 || limit.Min != limit.Max || used.Last > committed.Last || committed.Last > ceiling.Last || resident.Max > limit.Max {
+	if ceiling.Min <= 0 || ceiling.Min != ceiling.Max || (limit.Last != specLimit && limit.Last != math.Floor(specLimit/4096)*4096) || limit.Min <= 0 || limit.Min != limit.Max || used.Last > committed.Last || committed.Last > ceiling.Last || resident.Max > limit.Max || working.Max > resident.Max {
 		f.Missing = []string{"consistent effective heap and container limits"}
 		return
 	}
 	// These are independently sampled lower bounds on persistent pressure.
 	// Do not infer native memory by subtracting committed heap from RSS.
-	if resident.Min >= 0.9*limit.Last && ceiling.Last+native.Min+direct.Min >= limit.Last && used.Min >= 0.8*ceiling.Last && gc.Min >= 0.05 {
+	const heapPressure = 0.85
+	if working.Samples > 0 && working.Min >= 0.9*limit.Last && ceiling.Last+native.Min+direct.Min >= limit.Last && used.Min >= heapPressure*ceiling.Last && gc.Min >= 0.05 {
 		if limit.Last < 8*(1<<20) {
 			return
 		}
@@ -48,14 +56,19 @@ func evaluateJVM(f *Finding, specLimit float64) {
 		f.Summary = "Canary up to 12.5% more container memory while heap, GC and container pressure persist"
 		return
 	}
-	if used.Min >= 0.85*ceiling.Last && gc.Min >= 0.05 {
+	if used.Min >= heapPressure*ceiling.Last && gc.Min >= 0.05 {
 		f.State = "pressure"
 		f.Summary = "Heap remains near its maximum during sustained GC"
 		return
 	}
-	if ceiling.Last+native.Max+direct.Max >= limit.Last || resident.Max >= 0.9*limit.Last {
+	if ceiling.Last+native.Max+direct.Max >= limit.Last || working.Max >= 0.9*limit.Last {
 		f.State = "pressure"
 		f.Summary = "Little container headroom for heap and native memory"
+		return
+	}
+	if working.Samples == 0 && resident.Max >= 0.9*limit.Last {
+		f.Missing = append(f.Missing, "container working set excluding inactive file cache")
+		f.Summary = "Container usage includes cache; hold memory sizing until the working set is known"
 		return
 	}
 	f.State = "observed"
@@ -112,18 +125,31 @@ func evaluateGPU(f *Finding) {
 	queue := require(f, "queue", "")
 	throughput := require(f, "throughput", "")
 	capacity := require(f, "single_device_capacity", "")
+	peak := require(f, "representative_peak", "")
 	if len(f.Missing) > 0 {
 		return
 	}
-	if allocation.Last != 2 || idle != 1 || active != 1 || queue.Max > 0 || throughput.Min <= 0 || capacity.Min < throughput.Max*1.25 {
-		if !residentIdle {
-			f.Summary = "Keep GPU count; the one-device canary does not cover this demand"
-		}
+	switch {
+	case allocation.Last != 2:
+		f.Summary = "Keep GPU count; the supported canary starts with two whole devices"
+	case residentIdle:
+		return
+	case idle != 1 || active != 1:
+		f.Summary = "Keep GPU count; the window does not show one unused and one active device"
+	case queue.Max > 0:
+		f.Summary = "Keep GPU count; requests are waiting"
+	case throughput.Min <= 0:
+		f.Summary = "Hold GPU sizing until the worker serves sustained traffic"
+	case peak.Min <= 0 || capacity.Min < max(throughput.Max, peak.Max)*1.25:
+		f.Summary = "Keep GPU count; one-device capacity lacks headroom over representative demand"
+	default:
+		f.State = "proposal"
+	}
+	if f.State != "proposal" {
 		return
 	}
-	f.State = "proposal"
 	f.Original = 2
 	f.Proposed = 1
 	f.Unit = "devices"
-	f.Summary = fmt.Sprintf("Canary 2 → 1 whole A100; one device unused, single-device capacity %.1f requests/s", capacity.Min)
+	f.Summary = fmt.Sprintf("Canary 2 → 1 whole A100; one device unused for 15 min, %.1f requests/s covers the historical peak of %.1f", capacity.Min, peak.Max)
 }
