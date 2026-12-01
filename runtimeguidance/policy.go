@@ -12,8 +12,18 @@ func evaluateJVM(f *Finding, specLimit float64) {
 	used := require(f, "heap_used", "")
 	committed := require(f, "heap_committed", "")
 	ceiling := require(f, "heap_max", "")
-	native := require(f, "nonheap_used", "")
-	direct := require(f, "direct_used", "")
+	native, direct := Reading{}, Reading{}
+	for _, r := range f.Readings {
+		switch r.Signal {
+		case "nonheap_used":
+			native = require(f, r.Signal, "")
+		case "direct_used":
+			direct = require(f, r.Signal, "")
+		}
+	}
+	if native.Samples == 0 && direct.Samples == 0 {
+		f.Missing = append(f.Missing, "non-heap or direct memory")
+	}
 	gc := require(f, "gc_fraction", "")
 	resident := require(f, "container_used", "")
 	limit := require(f, "container_limit", "")
@@ -21,7 +31,7 @@ func evaluateJVM(f *Finding, specLimit float64) {
 	if len(f.Missing) > 0 {
 		return
 	}
-	if ceiling.Min <= 0 || ceiling.Min != ceiling.Max || limit.Last != specLimit || limit.Min <= 0 || limit.Min != limit.Max || used.Last > committed.Last || committed.Last > ceiling.Last || resident.Max > limit.Max {
+	if ceiling.Min <= 0 || ceiling.Min != ceiling.Max || (limit.Last != specLimit && limit.Last != math.Floor(specLimit/4096)*4096) || limit.Min <= 0 || limit.Min != limit.Max || used.Last > committed.Last || committed.Last > ceiling.Last || resident.Max > limit.Max {
 		f.Missing = []string{"consistent effective heap and container limits"}
 		return
 	}
@@ -56,7 +66,7 @@ func evaluateGPU(f *Finding) {
 	allocation := require(f, "allocation", "")
 	var devices []string
 	for _, r := range f.Readings {
-		if r.Signal == "utilization" && r.Device != "" && !slices.Contains(devices, r.Device) {
+		if (r.Source == "dcgm" || r.Source == "device-inventory") && r.Device != "" && !slices.Contains(devices, r.Device) {
 			devices = append(devices, r.Device)
 		}
 	}
@@ -80,7 +90,7 @@ func evaluateGPU(f *Finding) {
 		if exclusive.Min != 1 || exclusive.Max != 1 || exclusive.Profile != u.Profile {
 			f.Missing = append(f.Missing, "exclusive device assignment")
 		}
-		if u.Profile != "A100-SXM4-80GB" || used.Profile != u.Profile || total.Profile != u.Profile || total.Min < 78*1024 || total.Min != total.Max || used.Max > total.Min {
+		if u.Profile != "A100-SXM4-80GB" || used.Profile != u.Profile || total.Profile != u.Profile || total.Min < 78*1024 || total.Max > 82*1024 || total.Min != total.Max || used.Max > total.Min {
 			f.Missing = append(f.Missing, "supported dedicated A100 80 GB profile")
 			continue
 		}

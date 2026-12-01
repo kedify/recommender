@@ -109,6 +109,7 @@ func Analyze(scope Scope, input []Series) []Finding {
 	invalid := map[string]bool{}
 	hours := 0.0
 	allocated := false
+	allocationAmbiguous := false
 	seen := map[[3]string]bool{}
 	for _, s := range input {
 		def, ok := fields[s.Signal]
@@ -130,16 +131,25 @@ func Analyze(scope Scope, input []Series) []Finding {
 		}
 		if def.source != s.Source || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
 			invalid[group] = true
+			if s.Signal == "allocation" {
+				allocationAmbiguous = true
+			}
 			continue
 		}
 		key := [3]string{s.PodUID, s.Signal, s.Device}
 		if seen[key] {
+			if s.Signal == "allocation" {
+				allocationAmbiguous = true
+			}
 			invalid[group] = true
 			continue
 		}
 		seen[key] = true
 		r, integral, ok := summarize(scope.At, start, s, def)
 		if !ok {
+			if s.Signal == "allocation" {
+				allocationAmbiguous = true
+			}
 			invalid[group] = true
 			continue
 		}
@@ -172,7 +182,7 @@ func Analyze(scope Scope, input []Series) []Finding {
 			}
 		}
 		if group == "gpu" {
-			if allocated && !invalid[group] {
+			if allocated && !allocationAmbiguous {
 				f.ResourceHours = &hours
 			}
 			evaluateGPU(&f)

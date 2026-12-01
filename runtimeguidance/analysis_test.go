@@ -48,7 +48,12 @@ func TestGPUBounds(t *testing.T) {
 		{"unverified canary release", func(s []Series) []Series { s[9].Revision = ""; return s }, "held"},
 		{"unsupported device", func(s []Series) []Series { s[1].Profile = "MIG-1g"; return s }, "held"},
 		{"mixed releases", func(s []Series) []Series { s[2].Revision = "v1"; return s }, "held"},
+		{"unmatched framebuffer device", func(s []Series) []Series { return append(s, series("framebuffer_used", 28000, "GPU-extra")) }, "held"},
 		{"duplicate UUID", func(s []Series) []Series { return append(s, s[1]) }, "held"},
+		{"invalid device capacity", func(s []Series) []Series {
+			s[3] = series("framebuffer_total", float64(math.MaxInt64), "GPU-a")
+			return s
+		}, "held"},
 		{"unknown util", func(s []Series) []Series { s[1].Values[0].Value = math.NaN(); return s }, "held"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,6 +72,13 @@ func TestJVM(t *testing.T) {
 		name, state string
 		change      func(*Scope, []Series) []Series
 	}{
+		{"nonheap only", "observed", func(_ *Scope, s []Series) []Series { return append(s[:4], s[5:]...) }},
+		{"native measurements missing", "held", func(_ *Scope, s []Series) []Series { return append(s[:3], s[5:]...) }},
+		{"page-rounded cgroup limit", "observed", func(tg *Scope, s []Series) []Series {
+			tg.MemoryLimitBytes = 1e9
+			s[7] = series("container_limit", 999997440, "")
+			return s
+		}},
 		{"healthy", "observed", func(_ *Scope, s []Series) []Series { return s }},
 		{"pressure", "proposal", func(_ *Scope, s []Series) []Series {
 			s[0] = series("heap_used", 232<<20, "")
@@ -95,5 +107,18 @@ func TestJVM(t *testing.T) {
 				t.Fatal(f.Proposed)
 			}
 		})
+	}
+}
+
+func TestResourceHoursIndependentOfDeviceFeed(t *testing.T) {
+	input := gpu()
+	input[1].Values[0].Value = math.NaN()
+	held := Analyze(target(), input)[0]
+	if held.State != "held" || held.ResourceHours == nil || *held.ResourceHours != .5 {
+		t.Fatal(held)
+	}
+	duplicate := Analyze(target(), append(input, input[0]))[0]
+	if duplicate.ResourceHours != nil {
+		t.Fatal("ambiguous allocation produced resource-hours")
 	}
 }
