@@ -73,6 +73,7 @@ type Finding struct {
 type definition struct{ resource, source, origin, unit string }
 
 var fields = map[string]definition{
+	"exclusive":              {"gpu", "device-inventory", "configured", "dedicated"},
 	"jvm_expected":           {"jvm", "kubernetes", "configured", "container"},
 	"allocation":             {"gpu", "kubernetes", "configured", "devices"},
 	"utilization":            {"gpu", "dcgm", "measured", "%"},
@@ -123,6 +124,10 @@ func Analyze(scope Scope, input []Series) []Finding {
 			invalid[group] = true
 			continue
 		}
+		if (s.Source == "dcgm" || s.Signal == "exclusive") && (s.Device == "" || len(s.Device) > 96) {
+			invalid[group] = true
+			continue
+		}
 		if def.source != s.Source || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
 			invalid[group] = true
 			continue
@@ -157,6 +162,14 @@ func Analyze(scope Scope, input []Series) []Finding {
 		ready := scope.Complete && len(scope.CurrentPods) == 1 && !invalid[group]
 		if !ready {
 			f.Missing = append(f.Missing, "complete, unambiguous single-Pod inventory and sources")
+		}
+		if group == "jvm" {
+			for _, start := range scope.CurrentPods {
+				if start > 0 && scope.At-start < int64((Window+5*time.Minute)/time.Millisecond) {
+					f.Missing = append(f.Missing, "steady-state window after JVM startup")
+					break
+				}
+			}
 		}
 		if group == "gpu" {
 			if allocated && !invalid[group] {
@@ -217,7 +230,7 @@ func require(f *Finding, signal, device string) Reading {
 		if r.Signal != signal || r.Device != device {
 			continue
 		}
-		if r.Coverage < 0.90 || f.At-r.LastAt > maxGap.Milliseconds() {
+		if r.Coverage < 0.90 || f.At-r.LastAt > maxGap.Milliseconds() || slices.Contains(r.Buckets[:], nil) {
 			f.Missing = append(f.Missing, "recent 15-minute coverage for "+signal)
 		}
 		return r

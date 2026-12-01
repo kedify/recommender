@@ -30,7 +30,7 @@ func jvm() []Series {
 	return []Series{series("heap_used", 50<<20, ""), series("heap_committed", 72<<20, ""), series("heap_max", 128<<20, ""), series("nonheap_used", 18<<20, ""), series("direct_used", 8<<20, ""), series("gc_fraction", 0.001, ""), series("container_used", 90<<20, ""), series("container_limit", 256<<20, "")}
 }
 func gpu() []Series {
-	return []Series{series("allocation", 2, ""), series("utilization", 45, "GPU-a"), series("framebuffer_used", 28000, "GPU-a"), series("framebuffer_total", 81920, "GPU-a"), series("utilization", 0, "GPU-b"), series("framebuffer_used", 0, "GPU-b"), series("framebuffer_total", 81920, "GPU-b"), series("queue", 0, ""), series("throughput", 10, ""), series("single_device_capacity", 16, "")}
+	return []Series{series("allocation", 2, ""), series("utilization", 45, "GPU-a"), series("framebuffer_used", 28000, "GPU-a"), series("framebuffer_total", 81920, "GPU-a"), series("utilization", 0, "GPU-b"), series("framebuffer_used", 0, "GPU-b"), series("framebuffer_total", 81920, "GPU-b"), series("queue", 0, ""), series("throughput", 10, ""), series("single_device_capacity", 16, ""), series("exclusive", 1, "GPU-a"), series("exclusive", 1, "GPU-b")}
 }
 func TestGPUBounds(t *testing.T) {
 	for _, tc := range []struct {
@@ -44,6 +44,8 @@ func TestGPUBounds(t *testing.T) {
 		{"missing demand", func(s []Series) []Series { return s[:7] }, "held"},
 		{"changing demand", func(s []Series) []Series { s[8].Values[6].Value = 20; return s }, "held"},
 		{"partial dcgm", func(s []Series) []Series { s[4].Values = s[4].Values[14:]; return s }, "held"},
+		{"time-sliced", func(s []Series) []Series { s[10] = series("exclusive", 0, "GPU-a"); return s }, "held"},
+		{"unverified canary release", func(s []Series) []Series { s[9].Revision = ""; return s }, "held"},
 		{"unsupported device", func(s []Series) []Series { s[1].Profile = "MIG-1g"; return s }, "held"},
 		{"mixed releases", func(s []Series) []Series { s[2].Revision = "v1"; return s }, "held"},
 		{"duplicate UUID", func(s []Series) []Series { return append(s, s[1]) }, "held"},

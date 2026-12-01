@@ -35,7 +35,7 @@ func evaluateJVM(f *Finding, specLimit float64) {
 		f.Original = limit.Last
 		f.Proposed = math.Floor(limit.Last*1.125/(1<<20)) * (1 << 20)
 		f.Unit = "bytes"
-		f.Summary = "Canary a 12.5% higher container limit; heap and native memory leave little room"
+		f.Summary = "Canary up to 12.5% more container memory while heap, GC and container pressure persist"
 		return
 	}
 	if used.Min >= 0.85*ceiling.Last && gc.Min >= 0.05 {
@@ -72,14 +72,19 @@ func evaluateGPU(f *Finding) {
 	for _, device := range devices {
 		u := require(f, "utilization", device)
 		used := require(f, "framebuffer_used", device)
+		if u.Samples > 0 && used.Samples > 0 && u.Max == 0 && used.Min >= 1024 {
+			residentIdle = true
+		}
 		total := require(f, "framebuffer_total", device)
+		exclusive := require(f, "exclusive", device)
+		if exclusive.Min != 1 || exclusive.Max != 1 || exclusive.Profile != u.Profile {
+			f.Missing = append(f.Missing, "exclusive device assignment")
+		}
 		if u.Profile != "A100-SXM4-80GB" || used.Profile != u.Profile || total.Profile != u.Profile || total.Min < 78*1024 || total.Min != total.Max || used.Max > total.Min {
 			f.Missing = append(f.Missing, "supported dedicated A100 80 GB profile")
 			continue
 		}
-		if u.Min == 0 && used.Min >= 1024 {
-			residentIdle = true
-		}
+
 		if used.Max >= 0.8*total.Min {
 			f.Summary = "Hold GPU count; peak framebuffer use leaves little memory headroom"
 			return

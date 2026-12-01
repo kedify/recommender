@@ -8,6 +8,7 @@ Prometheus series use the gauge `kedify_insights_runtime_sample` and labels `nam
 |---|---|---|
 | kubernetes | allocation, jvm_expected | Whole GPU limit and exact extended resource name. An explicit JVM container marker can identify a missing runtime feed. |
 | dcgm | utilization, framebuffer_used, framebuffer_total | DCGM_FI_DEV_GPU_UTIL (percent), DCGM_FI_DEV_FB_USED and DCGM_FI_DEV_FB_TOTAL (MiB), each attributed to a device UUID and application Pod. Reject global or MIG device series for whole-device guidance. |
+| device-inventory | exclusive | One per physical UUID only for a verified single assignment with MIG, MPS and time slicing disabled in the active device-plugin configuration. |
 | serving | queue, throughput | Waiting requests and successful completed requests per second for this worker. |
 | verified-canary | single_device_capacity | Successful sustained requests per second in a one-device trial at the deployment latency/error SLO. The provider verifies the same model, workload revision, request mix, batch policy, model precision, dedicated A100 profile and warm-up. Supply the workload UID and revision explicitly. Omit the signal when any comparison is uncertain. |
 | jvm-exporter | heap_used, heap_committed, heap_max, nonheap_used | Simpleclient Hotspot 0.16 area-level jvm_memory_bytes_used/committed/max gauges, grouping by heap or nonheap. Heap max is the observed effective ceiling. |
