@@ -1,0 +1,114 @@
+// Copyright Kedify Inc.
+// SPDX-License-Identifier: LicenseRef-Kedify-Commercial-1.0 AND LicenseRef-Kedify-Public-Source-1.0
+package runtimeguidance
+
+import (
+	"fmt"
+	"math"
+	"slices"
+)
+
+func evaluateJVM(f *Finding, specLimit float64) {
+	used := require(f, "heap_used", "")
+	committed := require(f, "heap_committed", "")
+	ceiling := require(f, "heap_max", "")
+	native := require(f, "nonheap_used", "")
+	direct := require(f, "direct_used", "")
+	gc := require(f, "gc_fraction", "")
+	resident := require(f, "container_used", "")
+	limit := require(f, "container_limit", "")
+	f.Summary = "Hold JVM changes until runtime and container measurements cover steady state"
+	if len(f.Missing) > 0 {
+		return
+	}
+	if ceiling.Min <= 0 || ceiling.Min != ceiling.Max || limit.Last != specLimit || limit.Min <= 0 || limit.Min != limit.Max || used.Last > committed.Last || committed.Last > ceiling.Last || resident.Max > limit.Max {
+		f.Missing = []string{"consistent effective heap and container limits"}
+		return
+	}
+	// These are independently sampled lower bounds on persistent pressure.
+	// Do not infer native memory by subtracting committed heap from RSS.
+	if resident.Min >= 0.9*limit.Last && ceiling.Last+native.Min+direct.Min >= limit.Last && used.Min >= 0.8*ceiling.Last && gc.Min >= 0.05 {
+		if limit.Last < 8*(1<<20) {
+			return
+		}
+		f.State = "proposal"
+		f.Original = limit.Last
+		f.Proposed = math.Floor(limit.Last*1.125/(1<<20)) * (1 << 20)
+		f.Unit = "bytes"
+		f.Summary = "Canary a 12.5% higher container limit; heap and native memory leave little room"
+		return
+	}
+	if used.Min >= 0.85*ceiling.Last && gc.Min >= 0.05 {
+		f.State = "pressure"
+		f.Summary = "Heap remains near its maximum during sustained GC"
+		return
+	}
+	if ceiling.Last+native.Max+direct.Max >= limit.Last || resident.Max >= 0.9*limit.Last {
+		f.State = "pressure"
+		f.Summary = "Little container headroom for heap and native memory"
+		return
+	}
+	f.State = "observed"
+	f.Summary = "Keep current settings; observed heap and container memory have headroom"
+}
+
+func evaluateGPU(f *Finding) {
+	allocation := require(f, "allocation", "")
+	var devices []string
+	for _, r := range f.Readings {
+		if r.Signal == "utilization" && r.Device != "" && !slices.Contains(devices, r.Device) {
+			devices = append(devices, r.Device)
+		}
+	}
+	f.Summary = "Hold GPU sizing until device memory and serving demand are attributable"
+	if allocation.Samples > 0 && allocation.Profile != "nvidia.com/gpu" {
+		f.Missing = append(f.Missing, "dedicated whole-device allocation")
+	}
+	if len(devices) == 0 || allocation.Min != allocation.Max || allocation.Last != float64(len(devices)) {
+		f.Missing = append(f.Missing, "one attributed UUID per allocated device")
+	}
+	idle, active := 0, 0
+	residentIdle := false
+	for _, device := range devices {
+		u := require(f, "utilization", device)
+		used := require(f, "framebuffer_used", device)
+		total := require(f, "framebuffer_total", device)
+		if u.Profile != "A100-SXM4-80GB" || used.Profile != u.Profile || total.Profile != u.Profile || total.Min < 78*1024 || total.Min != total.Max || used.Max > total.Min {
+			f.Missing = append(f.Missing, "supported dedicated A100 80 GB profile")
+			continue
+		}
+		if u.Min == 0 && used.Min >= 1024 {
+			residentIdle = true
+		}
+		if used.Max >= 0.8*total.Min {
+			f.Summary = "Hold GPU count; peak framebuffer use leaves little memory headroom"
+			return
+		}
+		if used.Max == 0 && u.Max == 0 {
+			idle++
+		}
+		if u.Min > 0 && used.Min > 0 {
+			active++
+		}
+	}
+	if residentIdle {
+		f.Summary = "Idle compute still holds framebuffer memory; keep the GPU"
+	}
+	queue := require(f, "queue", "")
+	throughput := require(f, "throughput", "")
+	capacity := require(f, "single_device_capacity", "")
+	if len(f.Missing) > 0 {
+		return
+	}
+	if allocation.Last != 2 || idle != 1 || active != 1 || queue.Max > 0 || throughput.Min <= 0 || capacity.Min < throughput.Max*1.25 {
+		if !residentIdle {
+			f.Summary = "Keep GPU count; the one-device canary does not cover this demand"
+		}
+		return
+	}
+	f.State = "proposal"
+	f.Original = 2
+	f.Proposed = 1
+	f.Unit = "devices"
+	f.Summary = fmt.Sprintf("Canary 2 → 1 whole A100; one device unused, single-device capacity %.1f requests/s", capacity.Min)
+}

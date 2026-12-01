@@ -1,0 +1,239 @@
+// Copyright Kedify Inc.
+// SPDX-License-Identifier: LicenseRef-Kedify-Commercial-1.0 AND LicenseRef-Kedify-Public-Source-1.0
+
+// Package runtimeguidance evaluates bounded exporter observations without I/O.
+package runtimeguidance
+
+import (
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/kedify/recommender/analysis"
+)
+
+const (
+	Metric  = "kedify_insights_runtime_sample"
+	Version = "runtime-guidance/v1"
+	Window  = 15 * time.Minute
+	maxGap  = 90 * time.Second
+)
+
+// Scope describes current Kubernetes inventory in one cluster. A Pod running
+// since zero has an unknown container lifetime and cannot authorize a change.
+type Scope struct {
+	Target           analysis.Target
+	CurrentPods      map[string]int64
+	Complete         bool
+	MemoryLimitBytes float64
+	At               int64
+}
+
+// Series carries source samples, never interpolated or extended to query time.
+// Namespace and container are supplied by the scrape configuration. PodUID is
+// the application Pod UID, including on an exporter running outside that Pod.
+type Series struct {
+	Namespace, Container, PodUID, WorkloadUID, Revision string
+	Source, Signal, Device, Profile                     string
+	Values                                              []analysis.Sample
+}
+
+// Reading describes one input stream in the selected container lifetime.
+// Coverage is time between consecutive samples no more than 90 seconds apart.
+type Reading struct {
+	Buckets  [15]*float64 `json:"buckets"` // Per-minute maxima, oldest first; nil for a gap.
+	Signal   string       `json:"signal"`
+	Source   string       `json:"source"`
+	Origin   string       `json:"origin"`
+	PodUID   string       `json:"podUID"`
+	Device   string       `json:"device,omitempty"`
+	Profile  string       `json:"profile,omitempty"`
+	Unit     string       `json:"unit"`
+	Min      float64      `json:"min"`
+	Max      float64      `json:"max"`
+	Last     float64      `json:"last"`
+	FirstAt  int64        `json:"firstAt"`
+	LastAt   int64        `json:"lastAt"`
+	Coverage float64      `json:"coverage"`
+	Samples  int          `json:"samples"`
+}
+type Finding struct {
+	Resource      string    `json:"resource"`
+	State         string    `json:"state"`
+	Summary       string    `json:"summary"`
+	Missing       []string  `json:"missing,omitempty"`
+	Readings      []Reading `json:"readings,omitempty"`
+	Original      float64   `json:"original,omitempty"`
+	Proposed      float64   `json:"proposed,omitempty"`
+	Unit          string    `json:"unit,omitempty"`
+	ResourceHours *float64  `json:"resourceHours,omitempty"`
+	At            int64     `json:"at"`
+}
+type definition struct{ resource, source, origin, unit string }
+
+var fields = map[string]definition{
+	"jvm_expected":           {"jvm", "kubernetes", "configured", "container"},
+	"allocation":             {"gpu", "kubernetes", "configured", "devices"},
+	"utilization":            {"gpu", "dcgm", "measured", "%"},
+	"framebuffer_used":       {"gpu", "dcgm", "measured", "MiB"},
+	"framebuffer_total":      {"gpu", "dcgm", "measured", "MiB"},
+	"queue":                  {"gpu", "serving", "measured", "requests"},
+	"throughput":             {"gpu", "serving", "derived", "requests/s"},
+	"single_device_capacity": {"gpu", "verified-canary", "measured", "requests/s"},
+	"heap_used":              {"jvm", "jvm-exporter", "measured", "bytes"},
+	"heap_committed":         {"jvm", "jvm-exporter", "measured", "bytes"},
+	"heap_max":               {"jvm", "jvm-exporter", "measured", "bytes"},
+	"nonheap_used":           {"jvm", "jvm-exporter", "measured", "bytes"},
+	"direct_used":            {"jvm", "jvm-exporter", "measured", "bytes"},
+	"gc_fraction":            {"jvm", "jvm-exporter", "derived", "ratio"},
+	"container_used":         {"jvm", "cgroup", "measured", "bytes"},
+	"container_limit":        {"jvm", "cgroup", "configured", "bytes"},
+}
+
+// FromLabels accepts only fixed identity fields from a Prometheus series.
+func FromLabels(get func(string) string) Series {
+	return Series{Namespace: get("namespace"), Container: get("container"), PodUID: get("podUID"), WorkloadUID: get("workloadUID"), Revision: get("workloadRevision"), Signal: get("signal"), Source: get("source"), Device: get("deviceUUID"), Profile: get("profile")}
+}
+func Supports(signal, source string) bool { d, ok := fields[signal]; return ok && source == d.source }
+
+// Analyze returns at most one finding per runtime. Sizing and generic OOM
+// findings run independently. Duplicate series and partial inventories hold.
+func Analyze(scope Scope, input []Series) []Finding {
+	t := scope.Target
+	if t.WorkloadUID == "" || t.Release == "" || t.Container == "" || scope.At <= 0 {
+		return nil
+	}
+	groups := map[string][]Reading{}
+	invalid := map[string]bool{}
+	hours := 0.0
+	allocated := false
+	seen := map[[3]string]bool{}
+	for _, s := range input {
+		def, ok := fields[s.Signal]
+		start, owned := scope.CurrentPods[s.PodUID]
+		if !ok || !owned || s.PodUID == "" || s.Namespace != t.Namespace || s.Container != t.Container || (s.WorkloadUID != "" && s.WorkloadUID != t.WorkloadUID) || (s.Revision != "" && s.Revision != t.Release) {
+			continue
+		}
+		group := def.resource
+		if _, ok := groups[group]; !ok {
+			groups[group] = nil
+		}
+		if s.Signal == "single_device_capacity" && (s.WorkloadUID != t.WorkloadUID || s.Revision != t.Release || s.Profile != "A100-SXM4-80GB") {
+			invalid[group] = true
+			continue
+		}
+		if def.source != s.Source || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
+			invalid[group] = true
+			continue
+		}
+		key := [3]string{s.PodUID, s.Signal, s.Device}
+		if seen[key] {
+			invalid[group] = true
+			continue
+		}
+		seen[key] = true
+		r, integral, ok := summarize(scope.At, start, s, def)
+		if !ok {
+			invalid[group] = true
+			continue
+		}
+		if s.Signal == "allocation" {
+			allocated = allocated || r.Coverage > 0
+			hours += integral / float64(time.Hour.Milliseconds())
+		}
+		groups[group] = append(groups[group], r)
+	}
+	var out []Finding
+	for _, group := range []string{"gpu", "jvm"} {
+		rows, ok := groups[group]
+		if !ok {
+			continue
+		}
+		slices.SortFunc(rows, func(a, b Reading) int {
+			return strings.Compare(a.PodUID+"/"+a.Signal+"/"+a.Device, b.PodUID+"/"+b.Signal+"/"+b.Device)
+		})
+		f := Finding{Resource: group, State: "held", At: scope.At, Readings: rows}
+		ready := scope.Complete && len(scope.CurrentPods) == 1 && !invalid[group]
+		if !ready {
+			f.Missing = append(f.Missing, "complete, unambiguous single-Pod inventory and sources")
+		}
+		if group == "gpu" {
+			if allocated && !invalid[group] {
+				f.ResourceHours = &hours
+			}
+			evaluateGPU(&f)
+		} else {
+			evaluateJVM(&f, scope.MemoryLimitBytes)
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func summarize(at, start int64, s Series, d definition) (Reading, float64, bool) {
+	r := Reading{Signal: s.Signal, Source: s.Source, Origin: d.origin, Unit: d.unit, PodUID: s.PodUID, Device: s.Device, Profile: s.Profile}
+	cutoff := max(start, at-Window.Milliseconds())
+	covered := int64(0)
+	integral := 0.0
+	for _, p := range s.Values {
+		if p.Timestamp < cutoff || p.Timestamp > at {
+			continue
+		}
+		if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) || p.Value < 0 || (s.Signal == "utilization" && p.Value > 100) || (s.Signal == "gc_fraction" && p.Value > 1) || (s.Signal == "allocation" && math.Trunc(p.Value) != p.Value) {
+			return r, 0, false
+		}
+		if r.Samples == 0 {
+			r.Min = p.Value
+			r.Max = p.Value
+			r.FirstAt = p.Timestamp
+		} else {
+			gap := p.Timestamp - r.LastAt
+			if gap <= 0 {
+				return r, 0, false
+			}
+			if gap <= maxGap.Milliseconds() {
+				covered += gap
+				integral += r.Last * float64(gap)
+			}
+		}
+		r.Min = min(r.Min, p.Value)
+		r.Max = max(r.Max, p.Value)
+		r.Last = p.Value
+		r.LastAt = p.Timestamp
+		bucket := min(14, int((p.Timestamp-(at-Window.Milliseconds()))/time.Minute.Milliseconds()))
+		if v := r.Buckets[bucket]; v == nil || p.Value > *v {
+			value := p.Value
+			r.Buckets[bucket] = &value
+		}
+		r.Samples++
+	}
+	r.Coverage = float64(covered) / float64(Window.Milliseconds())
+	return r, integral, r.Samples > 0
+}
+
+func require(f *Finding, signal, device string) Reading {
+	for _, r := range f.Readings {
+		if r.Signal != signal || r.Device != device {
+			continue
+		}
+		if r.Coverage < 0.90 || f.At-r.LastAt > maxGap.Milliseconds() {
+			f.Missing = append(f.Missing, "recent 15-minute coverage for "+signal)
+		}
+		return r
+	}
+	f.Missing = append(f.Missing, signal)
+	return Reading{}
+}
+
+// CurrentScope verifies that the analyzed inventory belongs to this evaluation.
+// The memory signal is the effective Pod limit verified by the native adapter.
+func CurrentScope(t analysis.Target, id analysis.CurrentIdentity, inv analysis.Inventory, limit analysis.Signal, at int64) Scope {
+	fresh := func(ts int64) bool { return ts > 0 && ts <= at && at-ts <= maxGap.Milliseconds() }
+	s := Scope{Target: t, CurrentPods: inv.CurrentPods, At: at}
+	s.Complete = id.Available && !id.Ambiguous && id.WorkloadUID == t.WorkloadUID && id.Release == t.Release && fresh(id.Timestamp) && inv.Available && fresh(inv.Timestamp) && inv.Excluded == 0 && inv.Eligible == len(inv.CurrentPods)
+	if limit.Available && !limit.Unset && fresh(limit.Timestamp) {
+		s.MemoryLimitBytes = limit.Value
+	}
+	return s
+}
