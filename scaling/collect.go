@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -254,6 +255,9 @@ func Collect(ctx context.Context, read Reader, ns, optionalName, operatorNamespa
 	}
 	var out []Snapshot
 	for _, so := range sos.Items {
+		if optionalName == "" && !slices.ContainsFunc(so.Spec.Triggers, func(t trigger) bool { return t.Type == "redis" }) {
+			continue
+		}
 		if so.Metadata.excluded() || optionalName != "" && optionalName != so.Metadata.Name {
 			continue
 		}
