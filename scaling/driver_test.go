@@ -1,0 +1,127 @@
+package scaling
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func driverPair(t *testing.T) (object, controller) {
+	t.Helper()
+	var so object
+	var h controller
+	for _, doc := range []struct {
+		dst any
+		raw string
+	}{
+		{&so, `{"metadata":{"name":"worker"},"spec":{"triggers":[{"type":"redis","metadata":{"listName":"queue","listLength":"10"}},{"type":"cpu","metricType":"Utilization","metadata":{"value":"50"}}]},"status":{"externalMetricNames":["s0-redis-queue"],"resourceMetricNames":["cpu"],"triggersTypes":"redis,cpu"}}`},
+		{&h, `{"spec":{"minReplicas":1,"maxReplicas":5,"metrics":[{"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":50}}},{"type":"External","external":{"metric":{"name":"s0-redis-queue","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"target":{"type":"AverageValue","averageValue":"10"}}}]},"status":{"currentReplicas":2,"desiredReplicas":2,"currentMetrics":[{"type":"External","external":{"metric":{"name":"s0-redis-queue","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"current":{"averageValue":"0"}}},{"type":"Resource","resource":{"name":"cpu","current":{"averageUtilization":68,"averageValue":"68m"}}}],"conditions":[{"type":"ScalingActive","status":"True","reason":"ValidMetricFound","message":"the HPA was able to successfully calculate a replica count from cpu resource utilization (percentage of request)"},{"type":"AbleToScale","status":"True","reason":"ReadyForNewScale"}]}}`},
+	} {
+		if err := json.Unmarshal([]byte(doc.raw), doc.dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return so, h
+}
+func TestDriverMatchesControllerSelectionAndEveryCompetitor(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*object, *controller)
+		want   int
+		issue  bool
+	}{
+		{"zero queue and CPU wins", func(*object, *controller) {}, 2, false},
+		{"queue wins", func(_ *object, h *controller) {
+			h.Status.Conditions[0].Message = "the HPA was able to successfully calculate a replica count from external metric s0-redis-queue(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: worker,},MatchExpressions:[]LabelSelectorRequirement{},})"
+		}, 1, false},
+		{"changed controller text", func(_ *object, h *controller) { h.Status.Conditions[0].Message += " changed" }, driverUnrecognized, false},
+		{"stale condition after scale failure", func(_ *object, h *controller) { h.Status.Conditions[1].Status = "False" }, driverUnrecognized, false},
+		{"zero", func(_ *object, h *controller) { h.Status.CurrentReplicas = pointer(0) }, driverUnrecognized, false},
+		{"outside bounds", func(_ *object, h *controller) { h.Status.CurrentReplicas = pointer(6) }, driverUnrecognized, false},
+		{"missing competitor", func(_ *object, h *controller) { h.Status.CurrentMetrics = h.Status.CurrentMetrics[1:] }, driverIncomplete, false},
+		{"invalid competitor", func(_ *object, h *controller) { h.Status.CurrentMetrics[0].External.Current.AverageValue = "bad" }, driverIncomplete, false},
+		{"duplicate metric", func(_ *object, h *controller) { h.Status.CurrentMetrics[0] = h.Status.CurrentMetrics[1] }, driverIncomplete, false},
+		{"wrong selector", func(_ *object, h *controller) {
+			h.Status.CurrentMetrics[0].External.Metric.Selector.MatchLabels["scaledobject.keda.sh/name"] = "other"
+		}, driverIncomplete, false},
+		{"reordered triggers", func(s *object, _ *controller) { slices.Reverse(s.Spec.Triggers) }, 0, true},
+		{"stale KEDA status", func(s *object, _ *controller) { s.Status.TriggersTypes = "cpu,redis" }, 0, true},
+		{"replaced scaler with stale generated metric", func(s *object, _ *controller) {
+			s.Spec.Triggers[0].Type = "kafka"
+			s.Status.TriggersTypes = "kafka,cpu"
+		}, 0, true},
+		{"changed queue", func(s *object, _ *controller) { s.Spec.Triggers[0].Metadata["listName"] = "changed" }, 0, true},
+		{"changed queue target", func(s *object, _ *controller) { s.Spec.Triggers[0].Metadata["listLength"] = "3" }, 0, true},
+		{"cached", func(s *object, _ *controller) { s.Spec.Triggers[0].UseCachedMetrics = true }, 0, true},
+		{"composite", func(s *object, _ *controller) { s.Spec.Advanced.ScalingModifiers = map[string]any{"formula": "a+b"} }, 0, true},
+		{"fallback", func(s *object, _ *controller) { s.Spec.Fallback = json.RawMessage(`{"replicas":3}`) }, 0, true},
+		{"unknown metric type", func(_ *object, h *controller) { h.Spec.Metrics[0].Resource.Target.Type = "Value" }, 0, true},
+		{"over collection bound", func(s *object, _ *controller) { s.Spec.Triggers = make([]trigger, 5) }, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, h := driverPair(t)
+			tc.change(&s, &h)
+			cfg, selected, readings := observeDrivers(s, h)
+			if selected != tc.want || (cfg.Issue != "") != tc.issue {
+				t.Fatalf("selection %d, issue %q", selected, cfg.Issue)
+			}
+			if selected > 0 && (len(cfg.Signals) != 2 || cfg.Signals[0].Type != "redis" || *readings[0] != 0 || *readings[1] != 68) {
+				t.Fatal(cfg, readings)
+			}
+		})
+	}
+}
+func TestDriverHistoryAndWire(t *testing.T) {
+	so, h := driverPair(t)
+	cfg, _, reads := observeDrivers(so, h)
+	in := genericInput()
+	in.Config.TriggerCount = 2
+	in.Config.Driver = cfg
+	var rows []Reading
+	for i, selected := range []int{1, 1, 2, driverIncomplete, 1} {
+		at := int64(100 + 30*i)
+		s := controllerSample(at, true, at, 2, 2)
+		s.DriverSelection = selected
+		if selected > 0 {
+			s.DriverReadings = reads
+		}
+		for _, v := range Readings(Snapshot{Config: in.Config, Sample: s}) {
+			if i == 4 && v.Field == "driver_reading_1" {
+				continue
+			} // Partial transport must fail closed.
+			rows = append(rows, v)
+		}
+	}
+	histories, err := Histories(rows)
+	if err != nil || len(histories) != 1 {
+		t.Fatal(err)
+	}
+	at := time.Unix(220, 0)
+	got := Findings(histories[0], at)
+	var driver Result
+	for _, r := range got {
+		if r.Setting == ScalingDriver {
+			driver = r
+		}
+	}
+	if driver.Reason != "Scaling driver unknown" || driver.Latest.DriverSelection != 0 || driver.Proposed != nil || len(driver.DriverHistory) != 3 || driver.DriverHistory[0].Selection != 1 || driver.DriverHistory[1].Selection != 2 || driver.DriverHistory[2].Selection != 0 {
+		t.Fatal(driver)
+	}
+	if !strings.Contains(driver.Next, "matching") {
+		t.Fatal(driver.Next)
+	}
+	good := histories[0]
+	good.Samples = good.Samples[:3]
+	r := driverFinding(good, "")
+	if r.Latest.DriverSelection != 2 || !strings.Contains(r.Next, "cpu 68% / 50%") || r.Field != "" {
+		t.Fatal(r)
+	}
+	stale := Findings(good, at.Add(10*time.Minute))
+	for _, r := range stale {
+		if r.Setting == ScalingDriver && (r.Latest.DriverSelection != 0 || !strings.Contains(r.Next, "stale")) {
+			t.Fatal(r)
+		}
+	}
+}

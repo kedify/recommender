@@ -50,6 +50,16 @@ func Readings(snapshot Snapshot) []Reading {
 		out = append(out, controller)
 	}
 	add := func(field string, v float64) { r := base; r.Field = field; r.Value = v; out = append(out, r) }
+	if s.DriverSelection != 0 {
+		add("driver_selection", float64(s.DriverSelection))
+	}
+	if len(s.DriverReadings) == 2 {
+		for i, k := range driverReadingFields {
+			if v := s.DriverReadings[i]; v != nil {
+				add(k, float64(*v))
+			}
+		}
+	}
 	if s.CeilingTargetVersion > 0 {
 		add("ceiling_target_version", float64(s.CeilingTargetVersion))
 	}
@@ -128,6 +138,21 @@ func Histories(rows []Reading) ([]Input, error) {
 		case "config":
 			if len(r.Config) > 4096 || configID([]byte(r.Config)) != r.Key || json.Unmarshal([]byte(r.Config), &e.s.Config) != nil || e.s.Config.Namespace != r.Namespace || e.s.Config.Owner != r.Owner {
 				return nil, fmt.Errorf("invalid scaler identity")
+			}
+		case "driver_selection":
+			if r.Value >= driverUnrecognized && r.Value <= maxDriverTriggers && math.Trunc(r.Value) == r.Value {
+				s.DriverSelection = int(r.Value)
+			}
+		case "driver_reading_0", "driver_reading_1":
+			if r.Value >= 0 && r.Value <= maxExactMetric && math.Trunc(r.Value) == r.Value {
+				if s.DriverReadings == nil {
+					s.DriverReadings = make([]*int64, 2)
+				}
+				i := 0
+				if r.Field == driverReadingFields[1] {
+					i = 1
+				}
+				s.DriverReadings[i] = pointer(int64(r.Value))
 			}
 		case "ceiling_reading", "ceiling_target_version", "ceiling_conditions_since_ms":
 			if r.Value <= 0 || r.Value > maxExactMetric || math.Trunc(r.Value) != r.Value {

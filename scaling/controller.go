@@ -14,12 +14,19 @@ const (
 	Cooldown         = "scaling-cooldown"
 )
 
-var ControllerSettings = [...]string{ControllerHealth, ReplicaCeiling, ReplicaFloor, Readiness, Cooldown}
+var ControllerSettings = [...]string{ControllerHealth, ReplicaCeiling, ReplicaFloor, Readiness, Cooldown, ScalingDriver}
 
 func Findings(in Input, at time.Time) []Result {
 	var out []Result
 	if in.Config.ControllerEvidence {
 		out = controllerFindings(in, at)
+		if in.Config.Driver != nil && in.Config.TriggerCount > 1 {
+			var issue string
+			if len(out) > 0 && out[0].Setting == ControllerHealth {
+				issue = out[0].Reason
+			}
+			out = append(out, driverFinding(in, issue))
+		}
 	}
 	if in.Config.RedisExtension || !in.Config.ControllerEvidence {
 		redis := Evaluate(in, at)
