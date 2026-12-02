@@ -187,3 +187,21 @@ func TestCooldownWithUnevenObservationIntervals(t *testing.T) {
 		}
 	}
 }
+
+func TestCoarseReturnsExplainMissingCooldownEvidence(t *testing.T) {
+	in := genericInput()
+	in.Config.Min = 0
+	for i := range 6 {
+		active := i%2 != 0
+		pods := 0
+		at := int64(100 + 30*i)
+		if active {
+			pods = 1
+		}
+		in.Samples = append(in.Samples, controllerSample(at, active, at, pods, pods))
+	}
+	fs := Findings(in, time.Unix(250, 0))
+	if len(fs) != 1 || fs[0].Setting != Cooldown || fs[0].Episodes != 0 || fs[0].Proposed != nil || fs[0].Next == "" {
+		t.Fatal(fs)
+	}
+}

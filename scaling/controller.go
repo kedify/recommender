@@ -132,13 +132,28 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 	var episodes, candidate, shortest, longest int
 	block := ""
 	reset := func() {
-		warm, inactive, zero, waking, precedingZero = false, false, false, false, false
+		warm, inactive, zero, waking = false, false, false, false
 		episodes, candidate, shortest, longest = 0, 0, 0, 0
 		r.WaitLowerBoundMillis, r.WaitLowerBoundSeconds = 0, 0
 		block = ""
 	}
 	for _, s := range samples {
-		timed := s.controllerMeasured() && s.ReadStart > 0 && s.ReadStart <= s.At && s.At-s.ReadStart <= MaxGap.Milliseconds()
+		measured := s.controllerMeasured()
+		if !measured || previous != 0 && s.At-previous > MaxGap.Milliseconds() {
+			precedingZero, coldActivations = false, 0
+		}
+		// Coarse observations can establish repeated returns from zero even when
+		// they cannot measure the delay between activation and readiness.
+		if measured {
+			if !*s.Active && *s.Pods == 0 && *s.Desired == 0 {
+				precedingZero = true
+			}
+			if precedingZero && *s.Active {
+				coldActivations++
+				precedingZero = false
+			}
+		}
+		timed := measured && s.ReadStart > 0 && s.ReadStart <= s.At && s.At-s.ReadStart <= MaxGap.Milliseconds()
 		if !timed || previous != 0 && s.At-previous > min(MaxGap.Milliseconds(), int64(max(10, c.PollSeconds*2))*1000) {
 			reset()
 		}
@@ -147,13 +162,6 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 			continue
 		}
 		active := *s.Active
-		if !active && *s.Pods == 0 && *s.Desired == 0 {
-			precedingZero = true
-		}
-		if precedingZero && active {
-			coldActivations++
-			precedingZero = false
-		}
 		// Both kube timestamps are wall clocks. Bound source precision and skew.
 		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() || active && s.ReadStart-s.LastActive > int64(c.PollSeconds)*1000+clockSkew.Milliseconds()*2 {
 			reset()
@@ -237,6 +245,8 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		r.Next = "Set the acceptable time from activation to a ready worker."
 	case c.ExtraIdle <= 0 || c.ExtraIdle > 3600:
 		r.Next = "Set the extra idle time the workload can afford per return."
+	case episodes == 0:
+		r.Next = "Capture activity and readiness closer together during a cold return to measure the delay."
 	case episodes < 3:
 		r.Next = "Observe two comparable cold returns and one later confirming return."
 	case waking:
