@@ -50,10 +50,10 @@ func Readings(snapshot Snapshot) []Reading {
 		out = append(out, controller)
 	}
 	add := func(field string, v float64) { r := base; r.Field = field; r.Value = v; out = append(out, r) }
-	if s.DriverSelection != 0 {
+	if s.ControllerIssue == "" && s.DriverSelection != 0 {
 		add("driver_selection", float64(s.DriverSelection))
 	}
-	if len(s.DriverReadings) == 2 {
+	if s.ControllerIssue == "" && len(s.DriverReadings) == 2 {
 		for i, k := range driverReadingFields {
 			if v := s.DriverReadings[i]; v != nil {
 				add(k, float64(*v))
@@ -140,7 +140,7 @@ func Histories(rows []Reading) ([]Input, error) {
 				return nil, fmt.Errorf("invalid scaler identity")
 			}
 		case "driver_selection":
-			if r.Value >= driverUnrecognized && r.Value <= maxDriverTriggers && math.Trunc(r.Value) == r.Value {
+			if r.Value >= driverSkipped && r.Value <= maxDriverTriggers && math.Trunc(r.Value) == r.Value {
 				s.DriverSelection = int(r.Value)
 			}
 		case "driver_reading_0", "driver_reading_1":
