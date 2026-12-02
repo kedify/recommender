@@ -43,6 +43,7 @@ func TestGPUBounds(t *testing.T) {
 		{"idle resident A100", func(s []Series) []Series { s[1] = series("utilization", 0, "GPU-a"); return s }, "held"},
 		{"missing demand", func(s []Series) []Series { return s[:7] }, "held"},
 		{"unrepresentative quiet period", func(s []Series) []Series { s[12] = series("representative_peak", 22, ""); return s }, "held"},
+		{"historical peak below current demand", func(s []Series) []Series { s[12] = series("representative_peak", 5, ""); return s }, "held"},
 		{"missing historical peak", func(s []Series) []Series { return s[:12] }, "held"},
 		{"changing demand", func(s []Series) []Series { s[8].Values[6].Value = 20; return s }, "held"},
 		{"partial dcgm", func(s []Series) []Series { s[4].Values = s[4].Values[14:]; return s }, "held"},
@@ -108,6 +109,9 @@ func TestJVM(t *testing.T) {
 			f := Analyze(scope, input)[0]
 			if f.State != tc.state {
 				t.Fatalf("%s: %s %v", f.State, f.Summary, f.Missing)
+			}
+			if tc.name == "nonheap only" && (len(f.Missing) != 1 || f.Missing[0] != "direct_used") {
+				t.Fatalf("unmeasured direct memory missing from evidence: %+v", f)
 			}
 			if f.State == "proposal" && f.Proposed != 288<<20 {
 				t.Fatal(f.Proposed)

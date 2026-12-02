@@ -148,7 +148,9 @@ func evaluateGPU(f *Finding) {
 		f.Summary = "Keep GPU count; requests are waiting"
 	case throughput.Min <= 0:
 		f.Summary = "Hold GPU sizing until the worker serves sustained traffic"
-	case peak.Min <= 0 || capacity.Min < max(throughput.Max, peak.Max)*1.25:
+	case peak.Min < throughput.Max:
+		f.Summary = "Hold GPU sizing; current throughput exceeds the verified seven-day demand peak"
+	case capacity.Min < peak.Max*1.25:
 		f.Summary = "Keep GPU count; one-device capacity lacks headroom over representative demand"
 	default:
 		f.State = "proposal"
