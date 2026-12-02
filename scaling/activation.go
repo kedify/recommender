@@ -62,6 +62,8 @@ type Config struct {
 }
 
 type Sample struct {
+	// Earliest receipt boundary for the joined controller and target reads.
+	ReadStart       int64  `json:"readStart,omitempty"`
 	ControllerIssue string `json:"controllerIssue,omitempty"`
 	Limit           string `json:"limit,omitempty"`
 

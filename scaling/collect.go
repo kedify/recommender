@@ -197,6 +197,7 @@ func Collect(ctx context.Context, read Reader, ns, optionalName, operatorNamespa
 	if len(ns) > 63 || !dnsName.MatchString(ns) {
 		return nil, errors.New("one namespace is required")
 	}
+	readStart := now().UnixMilli()
 	var sos list[object]
 	if err := read(ctx, listed(path(kedaAPI, ns, "scaledobjects")), &sos); err != nil {
 		return nil, err
@@ -274,6 +275,7 @@ func Collect(ctx context.Context, read Reader, ns, optionalName, operatorNamespa
 		if snap.Sample.ControllerIssue != "" {
 			snap.Sample.Issue = snap.Sample.ControllerIssue
 		}
+		snap.Sample.ReadStart = readStart
 		snap.Sample.At = now().UnixMilli()
 		if snap.Sample.Issue != "excluded" {
 			out = append(out, snap)
