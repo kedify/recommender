@@ -17,7 +17,7 @@ func TestReplicaBoundNeedsExplicitLimit(t *testing.T) {
 		min, ready  int
 		want        string
 	}{
-		{"floor", "TooFewReplicas", 2, 2, ReplicaFloor}, {"cap", "TooManyReplicas", 2, 6, ReplicaCeiling}, {"stabilized ceiling", "TooManyReplicas", 2, 6, ""},
+		{"floor", "TooFewReplicas", 2, 2, ReplicaFloor}, {"idle floor", "TooFewReplicas", 2, 2, ""}, {"brief activity", "TooFewReplicas", 2, 2, ""}, {"cap", "TooManyReplicas", 2, 6, ReplicaCeiling}, {"stabilized ceiling", "TooManyReplicas", 2, 6, ""},
 		{"default HPA one", "TooFewReplicas", 0, 1, ""}, {"at cap alone", "", 2, 6, ""}, {"pinned", "TooManyReplicas", 6, 6, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -25,6 +25,9 @@ func TestReplicaBoundNeedsExplicitLimit(t *testing.T) {
 			in.Config.Min = tc.min
 			for i := 100; i <= 400; i += 30 {
 				s := controllerSample(int64(i), true, int64(i), tc.ready, tc.ready)
+				if tc.name == "idle floor" || tc.name == "brief activity" && i < 400 {
+					s.Active = pointer(false)
+				}
 				s.Limit = tc.limit
 				s.LimitCurrent = tc.name != "stabilized ceiling"
 				in.Samples = append(in.Samples, s)
@@ -147,5 +150,40 @@ func TestQuickReturnAndCoverageGapInvalidateCooldown(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCooldownWithUnevenObservationIntervals(t *testing.T) {
+	// Sample the same physical episodes every four or six seconds. The
+	// observed upper bound can shift, but the holdout and idle budget still apply.
+	for _, missing := range []bool{false, true} {
+		in := cooldownHistory([]int{26, 28, 28, 28})
+		var sampled []Sample
+		for i, s := range in.Samples {
+			if i%5 != 0 && i%5 != 2 && i != len(in.Samples)-1 {
+				continue
+			}
+			s.ReadStart -= 250
+			if missing {
+				s.ReadStart = 0
+			}
+			sampled = append(sampled, s)
+		}
+		in.Samples = sampled
+		fs := Findings(in, time.UnixMilli(sampled[len(sampled)-1].At))
+		if missing {
+			for _, f := range fs {
+				if f.Proposed != nil {
+					t.Fatal("missing acquisition times gave numeric advice")
+				}
+			}
+			continue
+		}
+		if len(fs) != 1 || fs[0].Proposed == nil || *fs[0].Proposed < 32 || *fs[0].Proposed > 40 || fs[0].Episodes < 3 {
+			for _, f := range fs {
+				t.Log(f.Proposed, f.Episodes, f.Next)
+			}
+			t.Fatal("jittered cooldown")
+		}
 	}
 }
