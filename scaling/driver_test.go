@@ -43,6 +43,18 @@ func TestDriverMatchesControllerSelectionAndEveryCompetitor(t *testing.T) {
 			h.Status.CurrentMetrics = nil
 			h.Status.Conditions[0] = condition{Type: "ScalingActive", Status: "False", Reason: "ScalingDisabled"}
 		}, driverSkipped, false},
+		{"zero omitted from the Kubernetes wire status", func(_ *object, h *controller) {
+			var observed controller
+			if err := json.Unmarshal([]byte(`{"status":{"currentMetrics":null,"desiredReplicas":0,"conditions":[{"type":"AbleToScale","status":"True","reason":"SucceededGetScale"},{"type":"ScalingActive","status":"False","reason":"ScalingDisabled"}]}}`), &observed); err != nil {
+				t.Fatal(err)
+			}
+			h.Status = observed.Status
+		}, driverSkipped, false},
+		{"missing status without an explicit idle condition", func(_ *object, h *controller) {
+			h.Status.CurrentReplicas = nil
+			h.Status.CurrentMetrics = nil
+			h.Status.Conditions = nil
+		}, driverIncomplete, false},
 		{"outside bounds", func(_ *object, h *controller) { h.Status.CurrentReplicas = pointer(6); h.Status.CurrentMetrics = nil }, driverSkipped, false},
 		{"missing competitor", func(_ *object, h *controller) { h.Status.CurrentMetrics = h.Status.CurrentMetrics[1:] }, driverIncomplete, false},
 		{"invalid competitor", func(_ *object, h *controller) { h.Status.CurrentMetrics[0].External.Current.AverageValue = "bad" }, driverIncomplete, false},
