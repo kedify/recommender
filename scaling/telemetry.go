@@ -50,6 +50,15 @@ func Readings(snapshot Snapshot) []Reading {
 		out = append(out, controller)
 	}
 	add := func(field string, v float64) { r := base; r.Field = field; r.Value = v; out = append(out, r) }
+	if s.CeilingTargetVersion > 0 {
+		add("ceiling_target_version", float64(s.CeilingTargetVersion))
+	}
+	if s.CeilingLimitedSince > 0 {
+		add("ceiling_limited_since_ms", float64(s.CeilingLimitedSince))
+	}
+	if s.CeilingReading != nil {
+		add("ceiling_reading", float64(*s.CeilingReading))
+	}
 	if s.LimitCurrent && s.Limit != "" {
 		add("limit_current", 1)
 	}
@@ -119,6 +128,18 @@ func Histories(rows []Reading) ([]Input, error) {
 		case "config":
 			if len(r.Config) > 4096 || configID([]byte(r.Config)) != r.Key || json.Unmarshal([]byte(r.Config), &e.s.Config) != nil || e.s.Config.Namespace != r.Namespace || e.s.Config.Owner != r.Owner {
 				return nil, fmt.Errorf("invalid scaler identity")
+			}
+		case "ceiling_reading", "ceiling_target_version", "ceiling_limited_since_ms":
+			if r.Value <= 0 || r.Value > maxExactMetric || math.Trunc(r.Value) != r.Value {
+				return nil, fmt.Errorf("invalid ceiling metric reading")
+			}
+			switch r.Field {
+			case "ceiling_reading":
+				s.CeilingReading = pointer(int64(r.Value))
+			case "ceiling_target_version":
+				s.CeilingTargetVersion = int64(r.Value)
+			case "ceiling_limited_since_ms":
+				s.CeilingLimitedSince = int64(r.Value)
 			}
 		case "controller_state":
 			s.ControllerIssue = r.Issue

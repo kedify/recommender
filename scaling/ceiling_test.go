@@ -1,0 +1,171 @@
+package scaling
+
+import (
+	"encoding/json"
+	"math"
+	"testing"
+	"time"
+)
+
+func TestCeilingReplicaArithmetic(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind      string
+		n               int
+		reading, target int64
+		want            int
+	}{
+		{"four workers at 14.5 units", externalAverage, 4, 14500, 10000, 6},
+		{"rounded average straddles a replica boundary", externalAverage, 4, 4, 3, 0},
+		{"rounded exact boundary", externalAverage, 4, 15000, 10000, 6},
+		{"CPU next worker", cpuUtilization, 2, 67, 50, 3},
+		{"CPU beyond evidenced step", cpuUtilization, 4, 90, 60, 0},
+		{"already within cap", externalAverage, 4, 8000, 10000, 0},
+		{"unrepresentable total", externalAverage, math.MaxInt32, maxExactMetric, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := CeilingMetric{Kind: tc.kind, Target: tc.target, RequestMilliCPU: 100}
+			got, ok := m.replicas(tc.n, tc.reading)
+			if ok != (tc.want != 0) || got != tc.want {
+				t.Fatalf("got %d %v", got, ok)
+			}
+		})
+	}
+}
+
+func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
+	for _, cpu := range []bool{false, true} {
+		var so object
+		so.Metadata.Name = "worker"
+		var h controller
+		var d deployment
+		if err := json.Unmarshal([]byte(`{"spec":{"template":{"spec":{"containers":[{"name":"worker","resources":{"requests":{"cpu":"100m"}}}]}}}}`), &d); err != nil {
+			t.Fatal(err)
+		}
+		if cpu {
+			so.Spec.Triggers = []trigger{{Type: "cpu", MetricType: "Utilization", Metadata: map[string]string{"value": "50", "containerName": "worker"}}}
+			if err := json.Unmarshal([]byte(`{"spec":{"metrics":[{"type":"ContainerResource","containerResource":{"name":"cpu","container":"worker","target":{"type":"Utilization","averageUtilization":50}}}]},"status":{"currentMetrics":[{"type":"ContainerResource","containerResource":{"name":"cpu","container":"worker","current":{"averageUtilization":65,"averageValue":"65m"}}}]}}`), &h); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			so.Spec.Triggers = []trigger{{Type: "metrics-api", MetricType: "AverageValue"}}
+			so.Status.ExternalMetricNames = []string{"s0-metric-api-depth"}
+			if err := json.Unmarshal([]byte(`{"spec":{"metrics":[{"type":"External","external":{"metric":{"name":"s0-metric-api-depth","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"target":{"type":"AverageValue","averageValue":"10"}}}]},"status":{"currentMetrics":[{"type":"External","external":{"metric":{"name":"s0-metric-api-depth","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"current":{"averageValue":"14500m"}}}]}}`), &h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m := ceilingMetric(so, h, d)
+		if m == nil || m.current(h, "worker") == nil {
+			t.Fatal("missing matched reading", m)
+		}
+		if cpu {
+			h.Status.CurrentMetrics[0].ContainerResource.Current.AverageValue = "80m"
+			if m.current(h, "worker") != nil {
+				t.Fatal("inconsistent CPU denominator")
+			}
+			d.Spec.Template.Spec.Containers[0].Resources.Requests = nil
+			if ceilingMetric(so, h, d) != nil {
+				t.Fatal("missing request")
+			}
+		} else {
+			h.Status.CurrentMetrics[0].External.Metric.Selector.MatchLabels["scaledobject.keda.sh/name"] = "other"
+			if m.current(h, "worker") != nil {
+				t.Fatal("unrelated status metric")
+			}
+			h.Spec.Metrics[0].External.Target.Type = "Value"
+			if ceilingMetric(so, h, d) != nil {
+				t.Fatal("absolute target treated as per-replica")
+			}
+			h.Spec.Metrics[0].External.Target.Type = "AverageValue"
+			so.Spec.Triggers[0].UseCachedMetrics = true
+			if ceilingMetric(so, h, d) != nil {
+				t.Fatal("cached trigger")
+			}
+			so.Spec.Triggers[0].UseCachedMetrics = false
+			so.Spec.Fallback = json.RawMessage(`{"replicas":3}`)
+			if ceilingMetric(so, h, d) != nil {
+				t.Fatal("configured fallback")
+			}
+			so.Spec.Fallback = nil
+			so.Spec.Advanced.ScalingModifiers = map[string]any{"formula": "x*y"}
+			if ceilingMetric(so, h, d) != nil {
+				t.Fatal("composite metric")
+			}
+		}
+	}
+}
+
+func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
+	for _, mode := range []string{"numeric", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
+		t.Run(mode, func(t *testing.T) {
+			in := genericInput()
+			c := &in.Config
+			c.Max = 4
+			c.MaxSafeReplicas = 7
+			c.CeilingMetric = &CeilingMetric{Kind: externalAverage, Name: "s0-metric-api-depth", Target: 10000}
+			if mode == "no budget" {
+				c.MaxSafeReplicas = 0
+			}
+			if mode == "budget too low" {
+				c.MaxSafeReplicas = 5
+			}
+			if mode == "two triggers" {
+				c.TriggerCount = 2
+			}
+			var rows []Reading
+			for i := range 11 {
+				at := int64(100 + 30*i)
+				s := controllerSample(at, true, at, 4, 4)
+				s.CeilingTargetVersion = 123
+				s.CeilingLimitedSince = 90000
+				if mode == "target changed" && i >= 5 {
+					s.CeilingTargetVersion = 124
+				}
+				if mode == "interrupted condition" && i >= 5 {
+					s.CeilingLimitedSince = s.At
+				}
+				s.Limit = "TooManyReplicas"
+				s.LimitCurrent = true
+				s.Current = pointer(4)
+				v := int64(14500 + 200*(i%2))
+				if mode == "frozen status" || mode == "stale latest" && i >= 5 {
+					v = 14500
+				}
+				if mode == "different demand" && i == 6 {
+					v = 17500
+				}
+				if mode == "wrong denominator" && i == 5 {
+					s.Current = pointer(3)
+				}
+				s.CeilingReading = &v
+				if mode == "missing reading" && i == 4 {
+					s.CeilingReading = nil
+				}
+				if mode == "historical bound breaks" && i == 3 {
+					s.LimitCurrent = false
+				}
+				rows = append(rows, Readings(Snapshot{Config: *c, Sample: s})...)
+			}
+			histories, err := Histories(rows)
+			if err != nil || len(histories) != 1 {
+				t.Fatal(err)
+			}
+			got := Findings(histories[0], time.Unix(400, 0))
+			if mode == "historical bound breaks" {
+				if len(got) != 0 {
+					t.Fatal(got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Setting != ReplicaCeiling || got[0].Field != "spec.maxReplicaCount" {
+				t.Fatal(got)
+			}
+			if mode == "numeric" {
+				if got[0].Proposed == nil || *got[0].Proposed != 6 {
+					t.Fatal(got[0].Next)
+				}
+			} else if got[0].Proposed != nil || got[0].Next == "" {
+				t.Fatal(mode, got[0].Next)
+			}
+		})
+	}
+}
