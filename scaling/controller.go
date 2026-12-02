@@ -1,0 +1,215 @@
+package scaling
+
+import (
+	"fmt"
+	"time"
+)
+
+// Stable IDs keep each reviewed setting independent across hourly evaluations.
+const (
+	ControllerHealth = "scaling-health"
+	ReplicaCeiling   = "replica-ceiling"
+	ReplicaFloor     = "replica-floor"
+	Readiness        = "scaling-readiness"
+	Cooldown         = "scaling-cooldown"
+)
+
+var ControllerSettings = [...]string{ControllerHealth, ReplicaCeiling, ReplicaFloor, Readiness, Cooldown}
+
+func Findings(in Input, at time.Time) []Result {
+	var out []Result
+	if in.Config.ControllerEvidence {
+		out = controllerFindings(in, at)
+	}
+	if in.Config.RedisExtension || !in.Config.ControllerEvidence {
+		redis := Evaluate(in, at)
+		redis.Setting, redis.Title = "redis-activation", "Queue activation"
+		if redis.Field != "" {
+			redis.Original = pointer(in.Config.ActivationItems)
+		}
+		out = append(out, redis)
+	}
+	return out
+}
+
+func controllerFindings(in Input, at time.Time) []Result {
+	c := in.Config
+	r := Result{Config: c, Setting: ControllerHealth, Title: "Scaling health"}
+	samples := in.Samples
+	hold := func(reason, next string) []Result { r.Reason, r.Next = reason, next; return []Result{r} }
+	if len(samples) == 0 || len(samples) > MaxSamples {
+		return hold("Missing controller observations", "Collect the ScaledObject, generated autoscaler and target together.")
+	}
+	last := samples[len(samples)-1]
+	r.From, r.To, r.Latest = samples[0].At, last.At, last
+	for i, s := range samples {
+		if i > 0 && s.At <= samples[i-1].At {
+			return hold("Observation timestamps conflict", "Collect a new observation window.")
+		}
+		if i%((len(samples)+29)/30) == 0 || i == len(samples)-1 {
+			r.Points = append(r.Points, s)
+		}
+	}
+	if r.To <= 0 || r.To > at.UnixMilli() || at.UnixMilli()-r.To > Freshness.Milliseconds() {
+		return hold("Controller observations are stale", "Check the Agent collection interval and latest observation.")
+	}
+	if last.ControllerIssue != "" {
+		return hold(last.ControllerIssue, "Inspect the ScaledObject conditions, generated controller and workload before tuning.")
+	}
+	if c.OperatorUID == "" || c.ControllerUID == "" || c.OwnerUID == "" || c.Generation < 1 || c.TargetUID == "" || c.Release == "" || c.ControllerKind != "HorizontalPodAutoscaler" || c.Version != "v2.21.0-3" || !last.controllerMeasured() {
+		return hold("Controller evidence is incomplete", "Verify ownership, the installed controller, workload revision and readiness.")
+	}
+	var out []Result
+	add := func(id, title, field, reason, next string, original *int) {
+		f := r
+		f.Setting, f.Title, f.Field, f.Reason, f.Next, f.Original = id, title, field, reason, next, original
+		out = append(out, f)
+	}
+	// A clipped HPA desired count alone cannot show demand beyond the bounds.
+	// Require a continuous five-minute window with the explicit limit reason.
+	stableSince := last.At
+	count := 0
+	for i := len(samples) - 1; i >= 0; i-- {
+		s := samples[i]
+		if !s.controllerMeasured() || stableSince-s.At > MaxGap.Milliseconds() || s.Limit != last.Limit || *s.Ready != *last.Ready || *s.Desired != *s.Ready || *s.Pods != *s.Ready || s.ControllerDesired == nil || *s.ControllerDesired != *s.Ready {
+			break
+		}
+		stableSince = s.At
+		count++
+	}
+	if count >= 3 && last.At-stableSince >= 5*time.Minute.Milliseconds() && c.Min < c.Max {
+		switch {
+		case last.Limit == "TooManyReplicas" && *last.Ready == c.Max:
+			add(ReplicaCeiling, "Replica ceiling", "spec.maxReplicaCount", "The HPA repeatedly requested more replicas than the maximum allows.", "Check demand, latency, downstream capacity and quota before raising the cap.", &c.Max)
+		case last.Limit == "TooFewReplicas" && c.Min > 0 && *last.Ready == c.Min:
+			add(ReplicaFloor, "Replica minimum", "spec.minReplicaCount", "The HPA repeatedly requested fewer replicas than the configured minimum.", "Check availability, disruption tolerance and cold-start requirements before lowering the minimum.", &c.Min)
+		}
+	}
+	// A sustained deficit is actionable even when the trigger units are unknown.
+	lagStart := last.At
+	for i := len(samples) - 1; i >= 0; i-- {
+		s := samples[i]
+		if !s.controllerMeasured() || lagStart-s.At > MaxGap.Milliseconds() || *s.Desired <= *s.Ready {
+			break
+		}
+		lagStart = s.At
+	}
+	if last.At-lagStart >= 2*time.Minute.Milliseconds() {
+		add(Readiness, "Replica readiness", "", "Requested replicas stayed unready for at least two minutes.", "Inspect scheduling, startup and readiness probes before changing scaling targets.", nil)
+	}
+	if c.Min > 0 && c.IdleReplicas == nil && c.CooldownExplicit {
+		add(Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", "The positive replica minimum keeps scale-to-zero disabled.", "Remove the explicit cooldown to clarify the configuration. HPA downscale stabilization still applies.", &c.CooldownSeconds)
+		out[len(out)-1].Remove = true
+	} else if c.Min == 0 && c.IdleReplicas == nil && c.InitialCooldown == 0 && c.TriggerCount == 1 && c.PollSeconds > 0 && c.PollSeconds <= 300 {
+		if f, ok := cooldownFinding(r, samples); ok {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (s Sample) controllerMeasured() bool {
+	return s.ControllerIssue == "" && s.Ready != nil && s.Desired != nil && s.Pods != nil && s.Active != nil && *s.Ready >= 0 && *s.Pods >= *s.Ready && *s.Desired >= 0
+}
+
+// Follow a ready singleton through natural scale-to-zero, renewed activation,
+// observed unready time and recovery. The first two completed returns set the
+// candidate. Every subsequent return independently tests that candidate.
+func cooldownFinding(r Result, samples []Sample) (Result, bool) {
+	c := r.Config
+	var warm, inactive, zero, waking, sawZero, sawActive bool
+	var anchor, start, lastUnready, previous int64
+	var episodes, candidate, shortest, longest int
+	valid := true
+	for _, s := range samples {
+		if !s.controllerMeasured() || previous != 0 && s.At-previous > min(MaxGap.Milliseconds(), int64(max(10, c.PollSeconds*2))*1000) {
+			warm, inactive, zero, waking = false, false, false, false
+		}
+		previous = s.At
+		if !s.controllerMeasured() {
+			continue
+		}
+		active := *s.Active
+		sawZero = sawZero || !active && *s.Pods == 0 && *s.Desired == 0
+		sawActive = sawActive || active
+		// Both kube timestamps are wall clocks. Bound source precision and skew.
+		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() {
+			warm, inactive, zero, waking = false, false, false, false
+			continue
+		}
+		if waking {
+			if active && *s.Ready == 0 {
+				lastUnready = s.At
+				continue
+			}
+			if active && *s.Ready > 0 {
+				episodes++
+				gap := int((start-anchor+999)/1000) + c.PollSeconds + int(clockSkew.Seconds())
+				missed := (lastUnready - start) / 1000
+				if episodes == 1 || gap < shortest {
+					shortest = gap
+				}
+				longest = max(longest, gap)
+				if episodes <= 2 {
+					// Round upward in whole polls with one additional poll of sampling margin.
+					candidate = max(candidate, ((gap+c.PollSeconds-1)/c.PollSeconds+1)*c.PollSeconds)
+				} else if gap > candidate {
+					valid = false
+				}
+				if missed <= int64(c.ReadyWithin) {
+					valid = false
+				}
+				if episodes == 1 || missed < r.WaitLowerBoundSeconds {
+					r.WaitLowerBoundSeconds = missed
+				}
+			}
+			waking, zero, warm, inactive = false, false, false, false
+		}
+		if active && *s.Ready == 1 && *s.Desired == 1 && *s.Pods == 1 && s.LastActive > 0 {
+			warm = true
+			inactive = false
+			zero = false
+			anchor = s.LastActive
+			continue
+		}
+		if warm && !active && s.LastActive >= anchor {
+			anchor = s.LastActive
+			if *s.Ready == 1 && *s.Desired == 1 {
+				inactive = true
+			}
+		}
+		if warm && inactive && !active && *s.Desired == 0 && *s.Pods == 0 && s.At-anchor >= int64(c.CooldownSeconds)*1000 {
+			zero = true
+		}
+		if zero && active {
+			if *s.Ready == 0 && s.LastActive > anchor {
+				start, lastUnready = s.At, s.At
+				waking = true
+			}
+			zero, warm = false, false
+		} else if *s.Pods > 1 || *s.Desired > 1 {
+			warm, zero = false, false
+		}
+	}
+	if episodes == 0 && !(sawZero && sawActive && c.ReadyWithin > 0) {
+		return Result{}, false
+	}
+	r.Setting, r.Title, r.Field, r.Original = Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", &c.CooldownSeconds
+	r.Episodes = episodes
+	r.Reason = fmt.Sprintf("Observed returns after scale-to-zero: %d.", episodes)
+	if episodes == 0 {
+		r.Reason = "The scale-to-zero and readiness sequence is incomplete."
+	}
+	r.Next = "Collect two returns and a separate confirming return. Set the readiness objective and extra idle-time budget."
+	if episodes < 3 || c.ReadyWithin <= 0 || c.ReadyWithin > 86400 || c.ExtraIdle <= 0 || c.ExtraIdle > 3600 {
+		return r, true
+	}
+	if !valid || longest-shortest > max(c.PollSeconds*2, 5) || candidate <= c.CooldownSeconds || candidate-c.CooldownSeconds > c.ExtraIdle {
+		r.Next = "Return times, readiness delays or extra idle time do not support a bounded change."
+		return r, true
+	}
+	r.Proposed = pointer(candidate)
+	r.Reason = fmt.Sprintf("Across %d returns, workers stayed unready for at least %ds with a %ds readiness objective.", episodes, r.WaitLowerBoundSeconds, c.ReadyWithin)
+	r.Next = fmt.Sprintf("Keep the last worker warm for up to %ds longer per idle period. Review the extra idle cost.", candidate-c.CooldownSeconds)
+	return r, true
+}
