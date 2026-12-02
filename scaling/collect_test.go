@@ -17,13 +17,16 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 		{"healthy", ""}, {"denied", "Raw trigger read is denied"}, {"stale", "Raw trigger reading is stale or invalid"},
 		{"scaler error", "Trigger reports scaler errors"}, {"fallback", "Controller is unhealthy, paused or in fallback"},
 		{"standalone", "Missing or competing autoscaler owner"}, {"second writer", "Missing or competing autoscaler owner"}, {"another owner", "Multiple ScaledObjects target this workload"},
-		{"KPA", "Verify the KPA version and effective defaults"}, {"canary", "Overlapping rollout or terminating Pods"},
+		{"KPA", "Verify the KPA version and effective defaults"}, {"class switch", "Requested and generated controller classes differ"}, {"canary", "Overlapping rollout or terminating Pods"},
 		{"target deleted", "Workload target is missing or unreadable"}, {"partial inventory", "Controller inventory is incomplete"},
 		{"stale owner", "ScaledObject changed during observation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var so object
 			so.Metadata = meta{Name: owner, Namespace: ns, UID: "so", Generation: 1, Annotations: map[string]string{"insights.kedify.io/queue-consumer": "exclusive", "insights.kedify.io/queue-wait-seconds": "30"}}
+			if tc.name == "class switch" {
+				so.Metadata.Annotations["autoscaling.kedify.io/class"] = "kpa"
+			}
 			so.Spec.ScaleTargetRef = ref{Name: "worker"}
 			so.Spec.Triggers = []trigger{{Type: "redis", Metadata: map[string]string{"listLength": "2", "activationListLength": "1"}}}
 			so.Status.HpaName = "keda-hpa-worker"

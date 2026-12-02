@@ -16,27 +16,34 @@ const (
 	Freshness       = 3 * time.Minute
 )
 
+// Mapped confirms the Redis trigger and generated metric agree. Numeric
+// trigger settings are authoritative only with this flag. ControllerMin and
+// ControllerMax carry separately observed values, including for a KPA.
 type Config struct {
-	Mapped          bool   `json:"mapped,omitempty"`
-	OperatorUID     string `json:"operatorUID,omitempty"`
-	ReplicaSetUID   string `json:"replicaSetUID,omitempty"`
-	Exclusive       bool   `json:"exclusive"`
-	Namespace       string `json:"namespace"`
-	Owner           string `json:"owner"`
-	OwnerUID        string `json:"ownerUID"`
-	Generation      int64  `json:"generation"`
-	Target          string `json:"target"`
-	TargetUID       string `json:"targetUID"`
-	Release         string `json:"release"`
-	Controller      string `json:"controller"`
-	ControllerUID   string `json:"controllerUID"`
-	ControllerKind  string `json:"controllerKind"`
-	Version         string `json:"version"`
-	Metric          string `json:"metric"`
-	Min             int    `json:"min"`
-	Max             int    `json:"max"`
-	PollSeconds     int    `json:"pollSeconds"`
-	CooldownSeconds int    `json:"cooldownSeconds"`
+	ControllerGeneration int64  `json:"controllerGeneration,omitempty"`
+	ControllerAPIVersion string `json:"controllerAPIVersion,omitempty"`
+	ControllerMin        *int   `json:"controllerMin,omitempty"`
+	ControllerMax        *int   `json:"controllerMax,omitempty"`
+	Mapped               bool   `json:"mapped,omitempty"`
+	OperatorUID          string `json:"operatorUID,omitempty"`
+	ReplicaSetUID        string `json:"replicaSetUID,omitempty"`
+	Exclusive            bool   `json:"exclusive"`
+	Namespace            string `json:"namespace"`
+	Owner                string `json:"owner"`
+	OwnerUID             string `json:"ownerUID"`
+	Generation           int64  `json:"generation"`
+	Target               string `json:"target"`
+	TargetUID            string `json:"targetUID"`
+	Release              string `json:"release"`
+	Controller           string `json:"controller"`
+	ControllerUID        string `json:"controllerUID"`
+	ControllerKind       string `json:"controllerKind"`
+	Version              string `json:"version"`
+	Metric               string `json:"metric"`
+	Min                  int    `json:"min"`
+	Max                  int    `json:"max"`
+	PollSeconds          int    `json:"pollSeconds"`
+	CooldownSeconds      int    `json:"cooldownSeconds"`
 	// Nil denotes the cluster controller setting, whose value may not be observable.
 	ScaleDownSeconds *int `json:"scaleDownSeconds,omitempty"`
 	ScaleUpSeconds   *int `json:"scaleUpSeconds,omitempty"`
@@ -104,19 +111,30 @@ func Evaluate(in Input, at time.Time) Result {
 	}
 	if last.Issue != "" {
 		r.Reason = last.Issue
-		r.Next = "Resolve the collection or controller condition and observe again."
+		switch last.Issue {
+		case "Raw trigger read is denied":
+			r.Next = fmt.Sprintf("Allow the collector to read external metric %s in %s.", c.Metric, c.Namespace)
+		case "Raw trigger read is unavailable", "Raw trigger reading is stale or invalid":
+			r.Next = "Check the KEDA external metric, its source time and scaler connectivity."
+		case "Overlapping rollout or terminating Pods", "Rollout or workload revision is unresolved", "Pod readiness is changing":
+			r.Next = "Observe the workload again after one ReplicaSet owns all ready Pods."
+		case "Trigger reports scaler errors", "Autoscaler metric check is failing":
+			r.Next = "Inspect ScaledObject events and the failing trigger before tuning."
+		default:
+			r.Next = "Resolve the reported controller or collection condition and observe again."
+		}
 		return r
 	}
 	if r.To <= 0 || r.To > at.UnixMilli() || at.UnixMilli()-r.To > Freshness.Milliseconds() {
 		r.Reason = "Queue observations are stale"
 		return r
 	}
-	if c.OperatorUID == "" || c.ReplicaSetUID == "" || c.OwnerUID == "" || c.TargetUID == "" || c.Generation < 1 || c.Release == "" || c.ControllerUID == "" || c.Metric == "" {
+	if c.Namespace == "" || c.Owner == "" || c.Target == "" || c.Controller == "" || c.OperatorUID == "" || c.ReplicaSetUID == "" || c.OwnerUID == "" || c.TargetUID == "" || c.Generation < 1 || c.Release == "" || c.ControllerUID == "" || c.Metric == "" {
 		r.Reason = "Controller or release identity is incomplete"
 		r.Next = "Verify the live owner and target UID."
 		return r
 	}
-	if !c.Mapped || c.ControllerKind != "HorizontalPodAutoscaler" || c.Version != "v2.21.0-3" {
+	if !c.Mapped || c.ControllerKind != "HorizontalPodAutoscaler" || c.ControllerAPIVersion != "autoscaling/v2" || c.Version != "v2.21.0-3" {
 		r.Reason = "Controller defaults need verification"
 		r.Next = "Check the installed controller and its generated settings."
 		return r
@@ -179,7 +197,8 @@ func Evaluate(in Input, at time.Time) Result {
 				reset()
 				continue
 			}
-			lastSingleton = s.At
+			// The metric may precede the end of the multi-resource read.
+			lastSingleton = min(s.At, s.RawAt) - clockSkew.Milliseconds()
 			// Source precision and bounded clock skew cannot contribute to the proof.
 			wait = (s.RawAt - start - 2*clockSkew.Milliseconds()) / 1000
 			qualified = wait > int64(c.WaitSeconds) && wait >= 2*int64(c.PollSeconds)
@@ -194,7 +213,7 @@ func Evaluate(in Input, at time.Time) Result {
 			reset()
 			continue
 		}
-		if !responded && *s.Ready > 0 && *s.Desired > 0 && s.LastActive > initialActive {
+		if !responded && *s.Ready > 0 && *s.Desired > 0 && s.LastActive > initialActive && s.LastActive >= lastSingleton && s.LastActive <= s.At+clockSkew.Milliseconds() {
 			wake = (s.At - lastSingleton + 999) / 1000
 			if wake+int64(c.PollSeconds) > int64(c.WaitSeconds) {
 				reset()

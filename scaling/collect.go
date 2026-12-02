@@ -312,6 +312,24 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	c.Controller = selected.Metadata.Name
 	c.ControllerUID = selected.Metadata.UID
 	c.Version = selected.Metadata.Labels["app.kubernetes.io/version"]
+	c.ControllerGeneration = selected.Metadata.Generation
+	c.ControllerMin, c.ControllerMax = selected.Spec.MinReplicas, selected.Spec.MaxReplicas
+	c.ControllerAPIVersion = "autoscaling/v2"
+	if c.ControllerKind == "KedifyPodAutoscaler" {
+		c.ControllerAPIVersion = "autoscaling.kedify.io/v1alpha1"
+	}
+	c.ScaleUpSeconds = selected.Spec.Behavior.ScaleUp.StabilizationWindowSeconds
+	c.ScaleDownSeconds = selected.Spec.Behavior.ScaleDown.StabilizationWindowSeconds
+	s.Sample.Current = selected.Status.CurrentReplicas
+	s.Sample.ControllerDesired = selected.Status.DesiredReplicas
+	// A class change can precede replacement of the generated object.
+	// Group routing and shard attribution need their own effective topology.
+	if class := strings.TrimSpace(so.Metadata.Annotations["autoscaling.kedify.io/class"]); class != "" && (class != "hpa" || c.ControllerKind != "HorizontalPodAutoscaler") && (class != "kpa" || c.ControllerKind != "KedifyPodAutoscaler") {
+		return "Requested and generated controller classes differ"
+	}
+	if strings.TrimSpace(so.Metadata.Annotations["scalinggroup.kedify.io/group"]) != "" {
+		return "Verify scaling-group ownership"
+	}
 	if c.ControllerKind != "HorizontalPodAutoscaler" {
 		if issue := observePods(ctx, read, s); issue != "" {
 			return issue
@@ -334,8 +352,6 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	c.Max = value(so.Spec.MaxReplicaCount, 100)
 	c.PollSeconds = value(so.Spec.PollingInterval, 30)
 	c.CooldownSeconds = value(so.Spec.CooldownPeriod, 300)
-	c.ScaleUpSeconds = selected.Spec.Behavior.ScaleUp.StabilizationWindowSeconds
-	c.ScaleDownSeconds = selected.Spec.Behavior.ScaleDown.StabilizationWindowSeconds
 	c.Exclusive = so.Metadata.Annotations["insights.kedify.io/queue-consumer"] == "exclusive"
 	for k := range so.Metadata.Annotations {
 		if strings.HasPrefix(k, "autoscaling.keda.sh/paused") || k == "autoscaling.keda.sh/force-activation" {
@@ -384,8 +400,6 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 		return "Autoscaler metric check is failing"
 	}
 	s.Sample.Active = pointer(active == "True")
-	s.Sample.Current = selected.Status.CurrentReplicas
-	s.Sample.ControllerDesired = selected.Status.DesiredReplicas
 	if so.Status.LastActiveTime != nil {
 		s.Sample.LastActive = so.Status.LastActiveTime.UnixMilli()
 	}
