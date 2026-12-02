@@ -1,0 +1,154 @@
+// Copyright Kedify Inc.
+// SPDX-License-Identifier: LicenseRef-Kedify-Commercial-1.0 AND LicenseRef-Kedify-Public-Source-1.0
+
+package batch
+
+import (
+	"cmp"
+	"math"
+	"slices"
+)
+
+type recordKey struct {
+	Target
+	Cohort
+	job, name string
+}
+type fields map[string]int64
+type snapshot struct {
+	at     int64
+	values fields
+}
+
+func (s *snapshot) put(key string, value, at int64) {
+	if at < s.at {
+		return
+	}
+	if at > s.at || s.values == nil {
+		s.at = at
+		s.values = fields{}
+	}
+	s.values[key] = value
+}
+
+type record struct {
+	job   snapshot
+	pods  map[string]*snapshot
+	peaks map[string]int64
+}
+
+// Native deduplicates watch deliveries by Job and Pod UID. Each object has
+// its own source clock because a Pod may be pruned before the Job finishes.
+// A verified working-set observation remains a lower bound for that Pod.
+type Native struct{ records map[recordKey]*record }
+
+func (n *Native) Add(labels map[string]string, at int64, value float64) {
+	if at <= 0 || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1<<53 || value != math.Trunc(value) {
+		return
+	}
+	t := Target{labels["namespace"], labels["workloadKind"], labels["workloadName"], labels["workloadUID"], labels["container"]}
+	if t.Kind != "Job" && t.Kind != "CronJob" && t.Kind != "ScaledJob" || t.Name == "" || t.Namespace == "" || t.UID == "" || t.Container == "" || labels["release"] == "" {
+		return
+	}
+	key := recordKey{t, Cohort{labels["release"], labels["input"]}, labels["jobUID"], labels["jobName"]}
+	if n.records == nil {
+		n.records = map[recordKey]*record{}
+	}
+	r := n.records[key]
+	if r == nil {
+		r = &record{pods: map[string]*snapshot{}, peaks: map[string]int64{}}
+		n.records[key] = r
+	}
+	field := labels["observation"]
+	uid := labels["podUID"]
+	if uid == "" {
+		r.job.put(field, int64(value), at)
+		return
+	}
+	if r.pods[uid] == nil {
+		r.pods[uid] = &snapshot{}
+	}
+	if field == "observed_memory_bytes" {
+		r.peaks[uid] = max(r.peaks[uid], int64(value))
+	}
+	r.pods[uid].put(field, int64(value), at)
+}
+func (f fields) has(keys ...string) bool {
+	for _, k := range keys {
+		if _, ok := f[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (r record) run(k recordKey) Run {
+	f := r.job.values
+	run := Run{Cohort: k.Cohort, UID: k.job, Name: k.name, Created: f["created_ms"], End: f["end_ms"], Active: f["active_job"] == 1, Eligible: f["single_execution"] == 1 && f.has("failed_pods", "succeeded_pods", "active_job"),
+		FailedPods: int(f["failed_pods"]), SucceededPods: int(f["succeeded_pods"]), DeadlineSeconds: f["deadline_seconds"], Request: f["request_bytes"], Limit: f["limit_bytes"], CPURequestMilli: f["cpu_request_milli"]}
+	switch f["outcome"] {
+	case 1:
+		run.Outcome = "succeeded"
+	case 2:
+		run.Outcome = "failed"
+	case 3:
+		run.Outcome = "deadline"
+	default:
+		run.Outcome = "incomplete"
+	}
+	for uid, snapshot := range r.pods {
+		p := snapshot.values
+		var work *int64
+		if v, ok := p["completed_work"]; ok {
+			work = &v
+		}
+		run.Pods = append(run.Pods, Pod{CompletedWork: work, UID: uid, Created: p["pod_created_ms"], Scheduled: p["scheduled_ms"], Started: p["started_ms"], Finished: p["finished_ms"], Restarts: int(p["restarts"]), OOM: p["oom"] == 1, Succeeded: p["pod_succeeded"] == 1, Running: p["pod_running"] == 1, Bound: p["pod_scheduled"] == 1, MatchesTemplate: p["pod_matches_template"] == 1 && p.has("oom", "restarts"), Request: p["pod_request_bytes"], ObservedMemory: r.peaks[uid]})
+	}
+	slices.SortFunc(run.Pods, func(a, b Pod) int { return cmp.Compare(a.UID, b.UID) })
+	return run
+}
+
+func (n *Native) Reviews(start, at int64) []Review {
+	owners := map[Target]Owner{}
+	runs := map[Target][]Run{}
+	for k, r := range n.records {
+		if r.job.at > at || r.job.at < start {
+			continue
+		}
+		if k.job != "" {
+			runs[k.Target] = append(runs[k.Target], r.run(k))
+			continue
+		}
+		old := owners[k.Target]
+		if old.ObservedAt == r.job.at && old.Cohort != k.Cohort {
+			// Conflicting identities at one instant cannot identify a current template.
+			old.CompleteSince = 0
+			if cmp.Or(cmp.Compare(k.Release, old.Release), cmp.Compare(k.Input, old.Input)) < 0 {
+				old.Cohort = k.Cohort
+			}
+			owners[k.Target] = old
+		} else if old.ObservedAt < r.job.at {
+			owners[k.Target] = Owner{Target: k.Target, Cohort: k.Cohort, Request: r.job.values["current_request_bytes"], ObservedAt: r.job.at, CompleteSince: r.job.values["complete_since_ms"], Generation: r.job.values["owner_generation"]}
+		}
+	}
+	var out []Review
+	for target, list := range runs {
+		owner, ok := owners[target]
+		if !ok {
+			// Keep the latest observed cohort visible as an investigation after the
+			// collector loses the owner. Its absent heartbeat prevents a proposal.
+			slices.SortFunc(list, func(a, b Run) int {
+				if d := cmp.Compare(b.Created, a.Created); d != 0 {
+					return d
+				}
+				return cmp.Compare(a.UID, b.UID)
+			})
+			owner = Owner{Target: target, Cohort: list[0].Cohort}
+		}
+		out = append(out, Evaluate(owner, list, start, at))
+	}
+	slices.SortFunc(out, func(a, b Review) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Name, b.Name), cmp.Compare(a.UID, b.UID), cmp.Compare(a.Container, b.Container))
+	})
+	return out
+}
