@@ -18,6 +18,7 @@ func series(signal string, v float64, device string) Series {
 	s := Series{Namespace: "insights-step6", Container: "app", PodUID: "p", WorkloadUID: "w", Revision: "v2", Signal: signal, Source: fields[signal].source, Device: device}
 	if signal == "allocation" {
 		s.Profile = "nvidia.com/gpu"
+		s.GPUInventory = DedicatedGPUInventory
 	}
 	if device != "" || (signal == "single_device_capacity" || signal == "representative_peak") {
 		s.Profile = "A100-SXM4-80GB"
@@ -93,42 +94,54 @@ func t4Canary() []Series {
 
 func TestDedicatedNVIDIACanary(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		modify   func([]Series)
-		proposal bool
+		name   string
+		modify func([]Series)
+		hold   string
 	}{
-		{"two matched Tesla T4s", func([]Series) {}, true},
+		{"two matched Tesla T4s", func([]Series) {}, ""},
+		{"legacy inventory", func(input []Series) { input[0].GPUInventory = "" }, "current Kubernetes check for dedicated NVIDIA resources"},
+		{"unrecognized inventory", func(input []Series) { input[0].GPUInventory = "something-else" }, "current Kubernetes check for dedicated NVIDIA resources"},
 		{"unqualified hardware", func(input []Series) {
 			for i := range input {
 				if input[i].Profile == "Tesla T4" {
 					input[i].Profile = "L4"
 				}
 			}
-		}, false},
-		{"A100 trial for T4 workload", func(input []Series) { input[9].Profile = "A100-SXM4-80GB" }, false},
-		{"A100 peak for T4 workload", func(input []Series) { input[12].Profile = "A100-SXM4-80GB" }, false},
-		{"T4 capacity disagreement", func(input []Series) { input[6].Values[2].Value = 16384 }, false},
+		}, "verified model and framebuffer capacity"},
+		{"A100 trial for T4 workload", func(input []Series) { input[9].Profile = "A100-SXM4-80GB" }, "trial and demand history for the same GPU model"},
+		{"A100 peak for T4 workload", func(input []Series) { input[12].Profile = "A100-SXM4-80GB" }, "trial and demand history for the same GPU model"},
+		{"T4 capacity disagreement", func(input []Series) { input[6].Values[2].Value = 16384 }, "verified model and framebuffer capacity"},
 		{"mixed qualified siblings", func(input []Series) {
 			for i, orig := range gpu() {
 				if orig.Device == "GPU-b" {
 					input[i] = orig
 				}
 			}
-		}, false},
-		{"resident idle sibling", func(input []Series) { input[5].Values[6].Value = 232.875 }, false},
-		{"AMD resource with NVIDIA canary", func(input []Series) { input[0].Profile = "amd.com/gpu" }, false},
-		{"AMD source with NVIDIA canary", func(input []Series) { input[1].Source = amdDeviceMetrics }, false},
+		}, "two identical NVIDIA device profiles and capacities"},
+		{"resident idle sibling", func(input []Series) { input[5].Values[6].Value = 232.875 }, "one unused and one active device"},
+		{"AMD resource with NVIDIA canary", func(input []Series) { input[0].Profile = "amd.com/gpu" }, "consistent GPU vendor"},
+		{"AMD partition with NVIDIA canary", func(input []Series) { input[0].Profile = "amd.com/cpx_nps4" }, "whole AMD GPU allocation"},
+		{"AMD source with NVIDIA canary", func(input []Series) { input[1].Source = amdDeviceMetrics }, "whole AMD GPU allocation"},
+		{"unknown resource", func(input []Series) { input[0].Profile = "" }, "dedicated whole-device allocation"},
+		{"dynamic resource claim", func(input []Series) { input[0].Profile = "dra" }, "dedicated whole-device allocation"},
+		{"mixed resources", func(input []Series) { input[0].Profile = "mixed" }, "dedicated whole-device allocation"},
+		{"three allocated GPUs", func(input []Series) {
+			for i := range input[0].Values {
+				input[0].Values[i].Value = 3
+			}
+		}, "requires two allocated NVIDIA GPUs"},
+		{"count changed", func(input []Series) { input[0].Values[0].Value = 3 }, "requires two allocated NVIDIA GPUs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := t4Canary()
 			tc.modify(input)
 			f := Analyze(target(), input)[0]
-			if tc.proposal {
+			if tc.hold == "" {
 				if f.State != "proposal" || f.Original != 2 || f.Proposed != 1 || !strings.Contains(f.Summary, "Tesla T4") {
 					t.Fatal(f)
 				}
-			} else if f.State != "held" || f.Proposed != 0 {
-				t.Fatal(f)
+			} else if f.State != "held" || f.Proposed != 0 || !strings.Contains(f.Summary+" "+strings.Join(f.Missing, ", "), tc.hold) {
+				t.Fatalf("want hold %q, got %s (%v)", tc.hold, f.Summary, f.Missing)
 			}
 		})
 	}
@@ -188,6 +201,9 @@ func TestAMDObservations(t *testing.T) {
 			f := Analyze(scope, tc.input)[0]
 			if (f.State == "observed") != tc.observed || f.Proposed != 0 || f.Original != 0 {
 				t.Fatal(f)
+			}
+			if !tc.observed && f.ResourceHours != nil {
+				t.Fatalf("held AMD inputs cannot establish whole-device hours: %v", *f.ResourceHours)
 			}
 			if tc.observed {
 				if f.ResourceHours == nil || *f.ResourceHours != .25*float64(tc.workers) {

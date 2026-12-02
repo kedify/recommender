@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 )
 
 func evaluateJVM(f *Finding, specLimit float64) {
@@ -95,7 +96,7 @@ var nvidiaCanaryProfiles = map[string]struct{ minMiB, maxMiB float64 }{
 
 func evaluateGPU(f *Finding, workers int) {
 	for _, r := range f.Readings {
-		if r.Source == amdDeviceMetrics || (r.Signal == "allocation" && r.Profile == "amd.com/gpu") {
+		if r.Source == amdDeviceMetrics || (r.Signal == "allocation" && strings.HasPrefix(r.Profile, "amd.com/")) {
 			observeAMD(f, workers)
 			return
 		}
@@ -111,8 +112,13 @@ func evaluateGPU(f *Finding, workers int) {
 		}
 	}
 	f.Summary = "Hold GPU sizing until device memory and serving demand are attributable"
-	if allocation.Samples > 0 && allocation.Profile != "nvidia.com/gpu" {
-		f.Missing = append(f.Missing, "dedicated whole-device allocation")
+	if allocation.Samples > 0 {
+		if allocation.Profile != "nvidia.com/gpu" {
+			f.Missing = append(f.Missing, "dedicated whole-device allocation")
+			f.ResourceHours = nil
+		} else if allocation.GPUInventory != DedicatedGPUInventory {
+			f.Missing = append(f.Missing, "current Kubernetes check for dedicated NVIDIA resources")
+		}
 	}
 	if len(devices) == 0 || allocation.Min != allocation.Max || allocation.Last != float64(len(devices)) {
 		f.Missing = append(f.Missing, "one attributed UUID per allocated device")
@@ -163,8 +169,10 @@ func evaluateGPU(f *Finding, workers int) {
 	if (capacity.Samples > 0 && capacity.Profile != profile) || (peak.Samples > 0 && peak.Profile != profile) {
 		f.Missing = append(f.Missing, "one-device trial and demand history for the same GPU model")
 	}
-	if !residentIdle && allocation.Samples > 0 && allocation.Profile == "nvidia.com/gpu" && allocation.Min == allocation.Max && allocation.Last != 2 {
-		f.Summary = "Keep GPU count. A 2-to-1 trial requires two allocated NVIDIA GPUs"
+	if allocation.Min != 2 || allocation.Max != 2 {
+		if !residentIdle && allocation.Samples > 0 && allocation.Profile == "nvidia.com/gpu" {
+			f.Summary = "Keep GPU count. A 2-to-1 trial requires two allocated NVIDIA GPUs"
+		}
 		return
 	}
 	if len(f.Missing) > 0 {
@@ -249,7 +257,12 @@ func observeAMD(f *Finding, workers int) {
 	if observedPods != workers {
 		f.Missing = append(f.Missing, "AMD observations for all current workers")
 	}
-	if len(f.Missing) == 0 {
-		f.State = "observed"
+	if len(f.Missing) > 0 {
+		// amd.com/gpu can also advertise a partition. Report whole-device hours
+		// only when the exporter confirms every allocated physical device.
+		f.ResourceHours = nil
+		f.Summary = "Hold AMD GPU observation until whole-device data is complete"
+		return
 	}
+	f.State = "observed"
 }

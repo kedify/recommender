@@ -13,6 +13,9 @@ import (
 	"github.com/kedify/recommender/analysis"
 )
 
+// DedicatedGPUInventory identifies a native Pod inventory checked for mixed, shared and claim-based resources.
+const DedicatedGPUInventory = "dedicated-v1"
+
 const (
 	Metric      = "kedify_insights_runtime_sample"
 	Version     = "runtime-guidance/v2"
@@ -36,7 +39,7 @@ type Scope struct {
 // the application Pod UID, including on an exporter running outside that Pod.
 type Series struct {
 	Namespace, Container, PodUID, WorkloadUID, Revision string
-	Source, Signal, Device, Profile                     string
+	Source, Signal, Device, Profile, GPUInventory       string
 	Values                                              []analysis.Sample
 }
 
@@ -66,6 +69,8 @@ type Reading struct {
 	LastAt      int64                    `json:"lastAt"`
 	Coverage    float64                  `json:"coverage"`
 	Samples     int                      `json:"samples"`
+	// GPUInventory records the native allocation check that qualified a count trial.
+	GPUInventory string `json:"gpuInventory,omitempty"`
 }
 type Finding struct {
 	Resource      string    `json:"resource"`
@@ -105,7 +110,12 @@ var fields = map[string]definition{
 
 // FromLabels accepts only fixed identity fields from a Prometheus series.
 func FromLabels(get func(string) string) Series {
-	return Series{Namespace: get("namespace"), Container: get("container"), PodUID: get("podUID"), WorkloadUID: get("workloadUID"), Revision: get("workloadRevision"), Signal: get("signal"), Source: get("source"), Device: get("deviceUUID"), Profile: get("profile")}
+	return Series{
+		Namespace: get("namespace"), Container: get("container"), PodUID: get("podUID"),
+		WorkloadUID: get("workloadUID"), Revision: get("workloadRevision"),
+		Signal: get("signal"), Source: get("source"), Device: get("deviceUUID"),
+		Profile: get("profile"), GPUInventory: get("gpuInventory"),
+	}
 }
 func Supports(signal, source string) bool {
 	d, ok := fields[signal]
@@ -215,6 +225,9 @@ func Analyze(scope Scope, input []Series) []Finding {
 
 func summarize(at, start int64, s Series, d definition) (Reading, float64, bool) {
 	r := Reading{Signal: s.Signal, Source: s.Source, Origin: d.origin, Unit: d.unit, PodUID: s.PodUID, Device: s.Device, Profile: s.Profile}
+	if s.Signal == "allocation" && s.Source == "kubernetes" && s.GPUInventory == DedicatedGPUInventory {
+		r.GPUInventory = DedicatedGPUInventory
+	}
 	cutoff := max(start, at-Window.Milliseconds())
 	covered := int64(0)
 	integral := 0.0
