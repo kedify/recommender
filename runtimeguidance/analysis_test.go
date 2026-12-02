@@ -81,6 +81,8 @@ func TestJVM(t *testing.T) {
 			s[7] = series("container_limit", 999997440, "")
 			return s
 		}},
+		{"historical heap exceeded ceiling", "held", func(_ *Scope, s []Series) []Series { s[0].Values[2].Value = 300 << 20; return s }},
+		{"historical commitment exceeded ceiling", "held", func(_ *Scope, s []Series) []Series { s[1].Values[2].Value = 300 << 20; return s }},
 		{"healthy", "observed", func(_ *Scope, s []Series) []Series { return s }},
 		{"pressure", "proposal", func(_ *Scope, s []Series) []Series {
 			s[0] = series("heap_used", 232<<20, "")

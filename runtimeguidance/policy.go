@@ -38,7 +38,7 @@ func evaluateJVM(f *Finding, specLimit float64) {
 	if len(f.Missing) > 0 {
 		return
 	}
-	if ceiling.Min <= 0 || ceiling.Min != ceiling.Max || (limit.Last != specLimit && limit.Last != math.Floor(specLimit/4096)*4096) || limit.Min <= 0 || limit.Min != limit.Max || used.Last > committed.Last || committed.Last > ceiling.Last || resident.Max > limit.Max || working.Max > resident.Max {
+	if ceiling.Min <= 0 || ceiling.Min != ceiling.Max || (limit.Last != specLimit && limit.Last != math.Floor(specLimit/4096)*4096) || limit.Min <= 0 || limit.Min != limit.Max || used.Last > committed.Last || used.Max > committed.Max || committed.Max > ceiling.Min || resident.Max > limit.Max || working.Max > resident.Max {
 		f.Missing = []string{"consistent effective heap and container limits"}
 		return
 	}
@@ -73,6 +73,14 @@ func evaluateJVM(f *Finding, specLimit float64) {
 	}
 	f.State = "observed"
 	f.Summary = "Keep current settings; observed heap and container memory have headroom"
+	if native.Samples == 0 || direct.Samples == 0 {
+		f.Summary = "Keep current settings; measured usage is below the limits, with partial native memory evidence"
+		if native.Samples == 0 {
+			f.Missing = []string{"nonheap_used"}
+		} else {
+			f.Missing = []string{"direct_used"}
+		}
+	}
 }
 
 func evaluateGPU(f *Finding) {
