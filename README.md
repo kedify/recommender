@@ -478,3 +478,13 @@ as specified in `go.mod`.
 Run `GOTOOLCHAIN=go1.27.3 go test ./...` and
 `GOTOOLCHAIN=go1.27.3 make lint` to validate changes. The lint version in the
 Makefile follows the CI pin.
+
+### Comparable batch executions
+
+The batch evaluator reviews the memory **request** of a digest-pinned, single-container worker running one completion with one Pod at a time and restart policy Never. For a CronJob or KEDA ScaledJob, set `insights.kedify.io/batch-input` on the Pod template to a stable, non-sensitive input class such as `pages-4096`. A Job label of the same name can identify a different input for that run. The review holds the current setting while mixed inputs are present at that template in the selected window. Use an empty class to collect investigations without numeric advice. An optional non-negative integer Pod annotation `insights.kedify.io/completed-work` records work explicitly reported by the workload when it succeeds. A standalone Job is its own owner and cannot provide three distinct Job UIDs.
+
+A cohort contains one cluster, parent UID, admitted template revision, container and input class. A Job UID identifies an execution and a Pod UID identifies a Pod attempt. The revision includes the Pod template, its release labels and Job execution controls. The Agent normalizes controller labels and API defaults before hashing. The evaluator counts retries, failures, deadlines, missing memory and incomplete executions. It retains up to 24 executions for inspection and counts the entire queried window.
+
+Three distinct, fully observed successful executions must each show a working set at least 25% above the current reservation. All comparable runs in the window must qualify. Each Pod must match the admitted container, have no observed retry or OOM and have measured scheduling, start and finish times. A current parent snapshot must match the revision. The proposal increases only the memory request by one step of at most 25% and stays below the existing finite memory limit. Read the observed completion-time range and compare it with subsequent runs. A larger reservation may increase scheduling delay. Requested byte-seconds and core-seconds cover measured container runtime. The evaluator estimates neither throughput nor cost.
+
+The native source is `kedify_insights_batch_attempt`. The managed hourly job and live KEDR use the same evaluator. KEDR needs this family in the selected Prometheus. A fresh owner snapshot and eligible per-Pod memory observations are required for an increase. Missing source data stays visible as a hold.

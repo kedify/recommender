@@ -1,0 +1,213 @@
+// Copyright Kedify Inc.
+// SPDX-License-Identifier: LicenseRef-Kedify-Commercial-1.0 AND LicenseRef-Kedify-Public-Source-1.0
+
+// Package batch reviews fixed-input Kubernetes executions. Times are Unix milliseconds.
+package batch
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+)
+
+const (
+	DetectorVersion = "batch-memory-request/v1"
+	PolicyVersion   = "fixed-input-three-success/v1"
+	Metric          = "kedify_insights_batch_attempt"
+	MinRuns         = 3
+	MaxDetails      = 24
+	FreshnessMS     = 300_000
+)
+
+type Target struct {
+	Namespace string `json:"namespace"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	UID       string `json:"uid"`
+	Container string `json:"container"`
+}
+type Cohort struct {
+	Release string `json:"release"`
+	Input   string `json:"input"`
+}
+type Pod struct {
+	CompletedWork   *int64 `json:"completedWork,omitempty"`
+	UID             string `json:"uid"`
+	Created         int64  `json:"created"`
+	Scheduled       int64  `json:"scheduled,omitempty"`
+	Started         int64  `json:"started,omitempty"`
+	Finished        int64  `json:"finished,omitempty"`
+	Restarts        int    `json:"restarts"`
+	OOM             bool   `json:"oom"`
+	Succeeded       bool   `json:"succeeded"`
+	Running         bool   `json:"running"`
+	Bound           bool   `json:"bound"`
+	MatchesTemplate bool   `json:"matchesTemplate"`
+	Request         int64  `json:"requestBytes"`
+	ObservedMemory  int64  `json:"observedMemoryBytes,omitempty"`
+}
+type Run struct {
+	Cohort
+	ObservedAt      int64  `json:"observedAt,omitempty"`
+	UID             string `json:"uid"`
+	Name            string `json:"name"`
+	Created         int64  `json:"created"`
+	End             int64  `json:"end,omitempty"`
+	Outcome         string `json:"outcome"`
+	Active          bool   `json:"active"`
+	Eligible        bool   `json:"eligible"`
+	FailedPods      int    `json:"failedPods"`
+	SucceededPods   int    `json:"succeededPods"`
+	DeadlineSeconds int64  `json:"deadlineSeconds,omitempty"`
+	Request         int64  `json:"requestBytes"`
+	Limit           int64  `json:"limitBytes"`
+	CPURequestMilli int64  `json:"cpuRequestMilli"`
+	Pods            []Pod  `json:"pods,omitempty"`
+}
+type Review struct {
+	OwnerGeneration int64 `json:"ownerGeneration,omitempty"`
+	OwnerObservedAt int64 `json:"ownerObservedAt,omitempty"`
+	Target
+	Cohort
+	WindowStart     int64 `json:"windowStart"`
+	EvaluatedAt     int64 `json:"evaluatedAt"`
+	CurrentRequest  int64 `json:"currentRequestBytes,omitempty"`
+	ProposedRequest int64 `json:"proposedRequestBytes,omitempty"`
+	Successful      int   `json:"successful"`
+	Failed          int   `json:"failed"`
+	Incomplete      int   `json:"incomplete"`
+	MissingUsage    int   `json:"missingUsage"`
+	OtherInputs     int   `json:"otherInputs"`
+	OtherRevisions  int   `json:"otherRevisions"`
+	Qualified       int   `json:"qualified"`
+	FastestMS       int64 `json:"fastestMs,omitempty"`
+	SlowestMS       int64 `json:"slowestMs,omitempty"`
+	// Sum for attempts with measured container start and finish only.
+	MemoryByteSeconds float64 `json:"memoryByteSeconds,omitempty"`
+	CPUCoreSeconds    float64 `json:"cpuCoreSeconds,omitempty"`
+	TimedAttempts     int     `json:"timedAttempts"`
+	Reason            string  `json:"reason"`
+	Tradeoff          string  `json:"tradeoff"`
+	Runs              []Run   `json:"runs"`
+	Omitted           int     `json:"omitted,omitempty"`
+}
+
+type Owner struct {
+	Generation int64
+	Target
+	Cohort
+	Request       int64
+	ObservedAt    int64
+	CompleteSince int64
+}
+
+// Evaluate expects one record per Job UID from one cluster and parent UID. Native
+// assembly below deduplicates deliveries before this boundary.
+func Evaluate(owner Owner, runs []Run, start, at int64) Review {
+	r := Review{Target: owner.Target, Cohort: owner.Cohort, CurrentRequest: owner.Request, OwnerObservedAt: owner.ObservedAt, OwnerGeneration: owner.Generation, WindowStart: start, EvaluatedAt: at}
+	r.Tradeoff = "A larger memory request reserves more memory for the worker and may increase scheduling delay. Completion time at the proposed request has not been measured."
+	proposal := owner.Request + owner.Request/4
+	supported := proposal > owner.Request && owner.Request > 0 && owner.Request <= 1<<50
+	seen := map[string]bool{}
+	mixedInput := false
+	conflictingIdentity := false
+	var completedWork *int64
+	mixedWork := false
+	ordered := slices.Clone(runs)
+	slices.SortFunc(ordered, compareRuns)
+	for _, run := range ordered {
+		if run.End != 0 && run.End < start || run.Created > at {
+			continue
+		}
+		if run.UID == "" || seen[run.UID] {
+			conflictingIdentity = true
+			continue
+		}
+		seen[run.UID] = true
+		if len(r.Runs) < MaxDetails {
+			r.Runs = append(r.Runs, run)
+		} else {
+			r.Omitted++
+		}
+		if run.Input != owner.Input {
+			r.OtherInputs++
+			mixedInput = mixedInput || run.Release == owner.Release
+			continue
+		}
+		if run.Release != owner.Release {
+			r.OtherRevisions++
+			continue
+		}
+		switch run.Outcome {
+		case "succeeded":
+			r.Successful++
+			if d := run.End - run.Created; d > 0 && run.End <= at {
+				if r.FastestMS == 0 || d < r.FastestMS {
+					r.FastestMS = d
+				}
+				r.SlowestMS = max(r.SlowestMS, d)
+			}
+		case "failed", "deadline":
+			r.Failed++
+		default:
+			r.Incomplete++
+		}
+		usage := false
+		for _, p := range run.Pods {
+			usage = usage || p.ObservedMemory > 0
+			if p.Started > 0 && p.Finished >= p.Started && p.Finished <= at && p.Request > 0 && p.MatchesTemplate {
+				sec := float64(p.Finished-p.Started) / 1000
+				r.MemoryByteSeconds += sec * float64(p.Request)
+				r.CPUCoreSeconds += sec * float64(run.CPURequestMilli) / 1000
+				r.TimedAttempts++
+			}
+		}
+		if !usage {
+			r.MissingUsage++
+		}
+		if !supported || run.Created < start || run.Created < owner.CompleteSince || run.Created <= 0 || run.End <= run.Created || run.End > at || !run.Eligible || run.Active || run.Outcome != "succeeded" || run.FailedPods != 0 || run.SucceededPods != 1 || len(run.Pods) != 1 || run.Request != owner.Request || run.Limit <= proposal {
+			continue
+		}
+		p := run.Pods[0]
+		if p.CompletedWork != nil {
+			if completedWork != nil && *completedWork != *p.CompletedWork {
+				mixedWork = true
+			}
+			completedWork = p.CompletedWork
+		}
+		if p.UID != "" && p.MatchesTemplate && p.Succeeded && !p.OOM && p.Restarts == 0 && p.Request == owner.Request && p.ObservedMemory >= proposal && p.Created >= run.Created && p.Scheduled >= p.Created && p.Started >= p.Scheduled && p.Finished > p.Started && p.Finished <= run.End {
+			r.Qualified++
+		}
+	}
+	switch {
+	case owner.UID == "" || owner.Container == "" || owner.Release == "" || owner.ObservedAt <= 0 || owner.ObservedAt < at-FreshnessMS || owner.ObservedAt > at || owner.CompleteSince <= 0:
+		r.Reason = "Hold until the current owner, template and collection history are confirmed."
+	case mixedInput || mixedWork:
+		r.Reason = "Hold because different inputs or completed work were observed at this template."
+	case owner.Input == "":
+		r.Reason = "Hold until a fixed input class is identified."
+	case r.Failed > 0:
+		r.Reason = "Investigate the failed execution and its Pod attempts before changing the memory request."
+	case r.Incomplete > 0:
+		r.Reason = "Hold until the incomplete executions have a terminal outcome."
+	case conflictingIdentity:
+		r.Reason = "Hold because an execution was reported with conflicting identity."
+	case r.MissingUsage > 0:
+		r.Reason = "Hold because a comparable execution has no eligible memory observation."
+	case r.Successful < MinRuns:
+		r.Reason = fmt.Sprintf("Hold until at least %d comparable executions have succeeded.", MinRuns)
+	case !supported || r.Qualified != r.Successful:
+		r.Reason = "Hold because the executions do not consistently support a larger reservation at the current setting."
+	default:
+		r.ProposedRequest = proposal
+		r.Reason = fmt.Sprintf("Review a 25%% memory request increase. Each of %d comparable successful runs used at least the proposed reservation.", r.Qualified)
+	}
+	return r
+}
+
+func compareRuns(a, b Run) int {
+	if o := cmp.Compare(b.Created, a.Created); o != 0 {
+		return o
+	}
+	return cmp.Or(cmp.Compare(a.UID, b.UID), cmp.Compare(b.ObservedAt, a.ObservedAt), cmp.Compare(a.Release, b.Release), cmp.Compare(a.Input, b.Input), cmp.Compare(a.Name, b.Name))
+}
