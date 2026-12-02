@@ -102,6 +102,11 @@ func observeDrivers(so object, h controller) (*DriverConfig, int, []*int64) {
 	}
 	// The HPA skips metric calculations at zero or when correcting replicas
 	// outside its bounds. No current metrics are expected on those passes.
+	// Kubernetes omits a zero currentReplicas from JSON. The explicit disabled
+	// condition distinguishes that case from an incomplete status.
+	if h.Status.CurrentReplicas == nil && status(h.Status.Conditions, "ScalingActive") == "False" && conditionReason(h.Status.Conditions, "ScalingActive") == "ScalingDisabled" {
+		return cfg, driverSkipped, nil
+	}
 	if n := h.Status.CurrentReplicas; n != nil && (*n == 0 || (h.Spec.MinReplicas != nil && *n < *h.Spec.MinReplicas) || (h.Spec.MaxReplicas != nil && *n > *h.Spec.MaxReplicas)) {
 		return cfg, driverSkipped, nil
 	}
