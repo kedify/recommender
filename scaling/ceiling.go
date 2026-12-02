@@ -3,6 +3,7 @@ package scaling
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -35,25 +36,27 @@ func targetVersion(version string) int64 {
 	return n
 }
 
-// A transition after the start of the observed window can reveal an
-// interruption between Agent passes.
+// Compare the most recent controller transition for equality across passes.
+// Agent and controller clocks can differ.
 func limitSince(conditions []condition) int64 {
-	var active, limited int64
+	var active, limited, able int64
 	for _, c := range conditions {
 		if c.Status != "True" || c.LastTransitionTime == nil {
 			continue
 		}
 		switch c.Type {
+		case "AbleToScale":
+			able = c.LastTransitionTime.UnixMilli()
 		case "ScalingActive":
 			active = c.LastTransitionTime.UnixMilli()
 		case "ScalingLimited":
 			limited = c.LastTransitionTime.UnixMilli()
 		}
 	}
-	if active <= 0 || limited <= 0 {
+	if active <= 0 || limited <= 0 || able <= 0 {
 		return 0
 	}
-	return max(active, limited)
+	return max(active, limited, able)
 }
 
 func metricMilli(raw string) int64 {
@@ -72,8 +75,10 @@ func metricMilli(raw string) int64 {
 	return n
 }
 
+var externalMetricName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+
 func (id identifier) matchesOwner(owner string) bool {
-	return dnsName.MatchString(id.Name) && len(id.Name) <= 253 && len(id.Selector.MatchLabels) == 1 && id.Selector.MatchLabels["scaledobject.keda.sh/name"] == owner && len(id.Selector.MatchExpressions) == 0
+	return len(id.Name) <= 253 && externalMetricName.MatchString(id.Name) && len(id.Selector.MatchLabels) == 1 && id.Selector.MatchLabels["scaledobject.keda.sh/name"] == owner && len(id.Selector.MatchExpressions) == 0
 }
 
 func cpuSource(m metric, container string) *resourceMetric {
@@ -195,12 +200,12 @@ func (m CeilingMetric) replicas(n int, reading int64) (int, bool) {
 func applyCeiling(r *Result, limited []Sample) {
 	c := r.Config
 	if c.MaxSafeReplicas <= c.Max {
-		r.Next = "Set insights.kedify.io/max-safe-replicas to a replica count your budget and downstream service can support above the current cap."
+		r.Next = "Set insights.kedify.io/max-safe-replicas after checking demand, latency, quota and downstream capacity above the current cap."
 		return
 	}
 	m := c.CeilingMetric
 	if c.TriggerCount != 1 || m == nil {
-		r.Next = "Verify a single external AverageValue metric or CPU utilization target, matching units and CPU requests."
+		r.Next = "Check that one uncached external AverageValue or CPU utilization trigger drives the HPA, without fallback or a formula. Verify CPU requests for the selected containers."
 		return
 	}
 	// Cover the most recent five minutes, including the observation at or
@@ -214,21 +219,24 @@ func applyCeiling(r *Result, limited []Sample) {
 	var candidate int
 	var previous int64
 	lastUpdate := window[0].At
-	changes := 0
+	var rose, fell bool
 	for i, s := range window {
-		if s.CeilingTargetVersion == 0 || s.CeilingTargetVersion != window[0].CeilingTargetVersion || s.CeilingLimitedSince <= 0 || s.CeilingLimitedSince > window[0].ReadStart {
-			r.Next = "Observe the same Deployment throughout five minutes of uninterrupted HPA pressure."
+		if s.CeilingTargetVersion == 0 || s.CeilingTargetVersion != window[0].CeilingTargetVersion || s.CeilingLimitedSince <= 0 || s.CeilingLimitedSince != window[0].CeilingLimitedSince {
+			r.Next = "Observe the same Deployment across five minutes with stable HPA conditions."
 			return
 		}
 		if s.ReadStart <= 0 || s.ReadStart > s.At || s.At-s.ReadStart > MaxGap.Milliseconds() || s.CeilingReading == nil || s.Current == nil || *s.Current != c.Max || s.Active == nil || !*s.Active {
 			r.Next = "Collect the matching HPA metric while every worker is active and ready at the cap."
+			if m.Kind == cpuUtilization && s.CeilingReading == nil {
+				r.Next = "Check the HPA CPU average and utilization against the workload CPU requests. Verify any container-specific target."
+			}
 			return
 		}
 		n, ok := m.replicas(c.Max, *s.CeilingReading)
 		if !ok {
 			r.Next = "The per-replica reading cannot establish an exact higher count. Check its precision and target."
 			if m.Kind == cpuUtilization {
-				r.Next = "HPA CPU status supports a one-worker increase only when the metric agrees. Check per-Pod coverage for larger increases."
+				r.Next = "The CPU readings do not establish exactly one additional worker at this cap. Review per-Pod coverage before choosing a larger increase."
 			}
 			return
 		}
@@ -242,13 +250,14 @@ func applyCeiling(r *Result, limited []Sample) {
 			return
 		}
 		if i > 0 && *s.CeilingReading != previous {
-			changes++
+			rose = rose || *s.CeilingReading > previous
+			fell = fell || *s.CeilingReading < previous
 			lastUpdate = s.At
 		}
 		previous = *s.CeilingReading
 	}
-	if changes < 2 {
-		r.Next = "Observe fresh HPA metric updates across the capped window."
+	if !rose || !fell {
+		r.Next = "Demand moved in only one direction or stayed flat. Observe a settled window before choosing a ceiling."
 		return
 	}
 	if candidate > c.MaxSafeReplicas {
