@@ -70,8 +70,8 @@ func (m meta) excluded() bool {
 
 type ref struct{ APIVersion, Kind, Name string }
 type condition struct {
-	Type, Status, Reason string
-	LastTransitionTime   *time.Time
+	Type, Status, Reason, Message string
+	LastTransitionTime            *time.Time
 }
 type trigger struct {
 	Type, MetricType string
@@ -94,6 +94,8 @@ type object struct {
 		LastActiveTime      *time.Time
 		HpaName             string
 		ExternalMetricNames []string
+		ResourceMetricNames []string
+		TriggersTypes       string
 		Conditions          []condition
 		Health              map[string]struct {
 			Status           string
@@ -304,11 +306,15 @@ func CollectOwners(ctx context.Context, read Reader, ns string, names []string, 
 		c := Config{OperatorUID: opUID, Namespace: ns, Owner: so.Metadata.Name, OwnerUID: so.Metadata.UID, Generation: so.Metadata.Generation, Target: so.Spec.ScaleTargetRef.Name}
 		c.ControllerEvidence = true
 		c.TriggerCount = len(so.Spec.Triggers)
+		if c.TriggerCount > 1 {
+			c.Driver = &DriverConfig{}
+		}
 		c.RedisExtension = len(so.Spec.Triggers) == 1 && so.Spec.Triggers[0].Type == "redis" && so.Spec.Triggers[0].Metadata["activationListLength"] == "1"
 		snap := Snapshot{Config: c}
 		if !complete {
 			snap.Sample.ControllerIssue = "Controller inventory is incomplete"
 			snap.Sample.Issue = snap.Sample.ControllerIssue
+			snap.Sample.DriverSelection, snap.Sample.DriverReadings = 0, nil
 		} else {
 			snap.Sample.ControllerIssue = observe(ctx, read, &snap, so, sos.Items, hpas.Items, kpas.Items, now)
 		}
@@ -415,6 +421,12 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	d, issue := observeTarget(ctx, read, s)
 	if issue != "" {
 		return issue
+	}
+	if c.Driver != nil {
+		c.Driver, s.Sample.DriverSelection, s.Sample.DriverReadings = observeDrivers(so, selected)
+	}
+	if status(so.Status.Conditions, "Ready") == "False" && conditionReason(so.Status.Conditions, "Ready") == "TriggerError" {
+		return "KEDA reports a trigger error"
 	}
 	if status(so.Status.Conditions, "Ready") != "True" || status(so.Status.Conditions, "Fallback") != "False" || status(so.Status.Conditions, "Paused") != "False" || status(selected.Status.Conditions, "AbleToScale") != "True" {
 		return "Controller is unhealthy, paused or in fallback"

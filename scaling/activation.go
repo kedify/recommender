@@ -20,6 +20,7 @@ const (
 // trigger settings are authoritative only with this flag. ControllerMin and
 // ControllerMax carry separately observed values, including for a KPA.
 type Config struct {
+	Driver             *DriverConfig  `json:"driver,omitempty"`
 	CeilingMetric      *CeilingMetric `json:"ceilingMetric,omitempty"`
 	MaxSafeReplicas    int            `json:"maxSafeReplicas,omitempty"`
 	TriggerCount       int            `json:"triggerCount,omitempty"`
@@ -64,10 +65,12 @@ type Config struct {
 }
 
 type Sample struct {
-	CeilingTargetVersion int64  `json:"ceilingTargetVersion,omitempty"`
-	CeilingLimitedSince  int64  `json:"ceilingLimitedSince,omitempty"`
-	CeilingReading       *int64 `json:"ceilingReading,omitempty"`
-	LimitCurrent         bool   `json:"limitCurrent,omitempty"`
+	DriverSelection      int      `json:"driverSelection,omitempty"`
+	DriverReadings       []*int64 `json:"driverReadings,omitempty"`
+	CeilingTargetVersion int64    `json:"ceilingTargetVersion,omitempty"`
+	CeilingLimitedSince  int64    `json:"ceilingLimitedSince,omitempty"`
+	CeilingReading       *int64   `json:"ceilingReading,omitempty"`
+	LimitCurrent         bool     `json:"limitCurrent,omitempty"`
 	// Earliest receipt boundary for the joined controller and target reads.
 	ReadStart       int64  `json:"readStart,omitempty"`
 	ControllerIssue string `json:"controllerIssue,omitempty"`
@@ -94,11 +97,12 @@ type Input struct {
 }
 
 type Result struct {
-	WaitLowerBoundMillis int64  `json:"waitLowerBoundMillis,omitempty"`
-	Setting              string `json:"setting,omitempty"`
-	Title                string `json:"title,omitempty"`
-	Original             *int   `json:"original,omitempty"`
-	Remove               bool   `json:"remove,omitempty"`
+	DriverHistory        []DriverPeriod `json:"driverHistory,omitempty"`
+	WaitLowerBoundMillis int64          `json:"waitLowerBoundMillis,omitempty"`
+	Setting              string         `json:"setting,omitempty"`
+	Title                string         `json:"title,omitempty"`
+	Original             *int           `json:"original,omitempty"`
+	Remove               bool           `json:"remove,omitempty"`
 
 	WakeUpperBoundSeconds int64  `json:"wakeUpperBoundSeconds,omitempty"`
 	Config                Config `json:"config"`
