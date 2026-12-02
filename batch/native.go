@@ -82,9 +82,14 @@ func (f fields) has(keys ...string) bool {
 	return true
 }
 
-func (r record) run(k recordKey) Run {
-	f := r.job.values
-	run := Run{ObservedAt: r.job.at, Cohort: k.Cohort, UID: k.job, Name: k.name, Created: f["created_ms"], End: f["end_ms"], Active: f["active_job"] == 1, Eligible: f["single_execution"] == 1 && f.has("failed_pods", "succeeded_pods", "active_job"),
+func (r record) run(k recordKey, start, at int64) (Run, bool) {
+	var f fields
+	var observedAt int64
+	if r.job.at >= start && r.job.at <= at {
+		f = r.job.values
+		observedAt = r.job.at
+	}
+	run := Run{ObservedAt: observedAt, Cohort: k.Cohort, UID: k.job, Name: k.name, Created: f["created_ms"], End: f["end_ms"], Active: f["active_job"] == 1, Eligible: f["single_execution"] == 1 && f.has("failed_pods", "succeeded_pods", "active_job"),
 		FailedPods: int(f["failed_pods"]), SucceededPods: int(f["succeeded_pods"]), DeadlineSeconds: f["deadline_seconds"], Request: f["request_bytes"], Limit: f["limit_bytes"], CPURequestMilli: f["cpu_request_milli"]}
 	switch f["outcome"] {
 	case 1:
@@ -97,6 +102,12 @@ func (r record) run(k recordKey) Run {
 		run.Outcome = "incomplete"
 	}
 	for uid, snapshot := range r.pods {
+		if snapshot.at < start || snapshot.at > at {
+			continue
+		}
+		if f == nil {
+			run.ObservedAt = max(run.ObservedAt, snapshot.at)
+		}
 		p := snapshot.values
 		var work *int64
 		if v, ok := p["completed_work"]; ok {
@@ -105,18 +116,20 @@ func (r record) run(k recordKey) Run {
 		run.Pods = append(run.Pods, Pod{CompletedWork: work, UID: uid, Created: p["pod_created_ms"], Scheduled: p["scheduled_ms"], Started: p["started_ms"], Finished: p["finished_ms"], Restarts: int(p["restarts"]), OOM: p["oom"] == 1, Succeeded: p["pod_succeeded"] == 1, Running: p["pod_running"] == 1, Bound: p["pod_scheduled"] == 1, MatchesTemplate: p["pod_matches_template"] == 1 && p.has("oom", "restarts"), Request: p["pod_request_bytes"], ObservedMemory: r.peaks[uid]})
 	}
 	slices.SortFunc(run.Pods, func(a, b Pod) int { return cmp.Compare(a.UID, b.UID) })
-	return run
+	return run, len(f) > 0 || len(run.Pods) > 0
 }
 
 func (n *Native) Reviews(start, at int64) []Review {
 	owners := map[Target]Owner{}
 	runs := map[Target][]Run{}
 	for k, r := range n.records {
-		if r.job.at > at || r.job.at < start {
+		if k.job != "" {
+			if run, ok := r.run(k, start, at); ok {
+				runs[k.Target] = append(runs[k.Target], run)
+			}
 			continue
 		}
-		if k.job != "" {
-			runs[k.Target] = append(runs[k.Target], r.run(k))
+		if r.job.at > at || r.job.at < start {
 			continue
 		}
 		old := owners[k.Target]
@@ -131,18 +144,18 @@ func (n *Native) Reviews(start, at int64) []Review {
 			owners[k.Target] = Owner{Target: k.Target, Cohort: k.Cohort, Request: r.job.values["current_request_bytes"], ObservedAt: r.job.at, CompleteSince: r.job.values["complete_since_ms"], Generation: r.job.values["owner_generation"]}
 		}
 	}
+	for target := range owners {
+		if _, exists := runs[target]; !exists {
+			runs[target] = nil
+		}
+	}
 	var out []Review
 	for target, list := range runs {
 		owner, ok := owners[target]
 		if !ok {
 			// Keep the latest observed cohort visible as an investigation after the
 			// collector loses the owner. Its absent heartbeat prevents a proposal.
-			slices.SortFunc(list, func(a, b Run) int {
-				if d := cmp.Compare(b.Created, a.Created); d != 0 {
-					return d
-				}
-				return cmp.Compare(a.UID, b.UID)
-			})
+			slices.SortFunc(list, compareRuns)
 			owner = Owner{Target: target, Cohort: list[0].Cohort}
 		}
 		out = append(out, Evaluate(owner, list, start, at))

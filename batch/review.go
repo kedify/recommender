@@ -114,12 +114,7 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 	var completedWork *int64
 	mixedWork := false
 	ordered := slices.Clone(runs)
-	slices.SortFunc(ordered, func(a, b Run) int {
-		if o := cmp.Compare(b.Created, a.Created); o != 0 {
-			return o
-		}
-		return cmp.Or(cmp.Compare(a.UID, b.UID), cmp.Compare(b.ObservedAt, a.ObservedAt), cmp.Compare(a.Release, b.Release), cmp.Compare(a.Input, b.Input), cmp.Compare(a.Name, b.Name))
-	})
+	slices.SortFunc(ordered, compareRuns)
 	for _, run := range ordered {
 		if run.End != 0 && run.End < start || run.Created > at {
 			continue
@@ -208,4 +203,11 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 		r.Reason = fmt.Sprintf("Review a 25%% memory request increase. Each of %d comparable successful runs used at least the proposed reservation.", r.Qualified)
 	}
 	return r
+}
+
+func compareRuns(a, b Run) int {
+	if o := cmp.Compare(b.Created, a.Created); o != 0 {
+		return o
+	}
+	return cmp.Or(cmp.Compare(a.UID, b.UID), cmp.Compare(b.ObservedAt, a.ObservedAt), cmp.Compare(a.Release, b.Release), cmp.Compare(a.Input, b.Input), cmp.Compare(a.Name, b.Name))
 }

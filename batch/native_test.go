@@ -59,3 +59,29 @@ func TestConflictingJobIdentityUsesLatestSnapshotOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeIncompleteAndAsOfCutoff(t *testing.T) {
+	var n Native
+	labels := map[string]string{"namespace": "ns", "workloadKind": "CronJob", "workloadName": "pages", "workloadUID": "parent", "container": "worker", "release": "current", "input": "small"}
+	add := func(at int64, k string, value float64) { labels["observation"] = k; n.Add(labels, at, value) }
+	add(9000, "current_request_bytes", 80)
+	add(9000, "complete_since_ms", 100)
+	if got := n.Reviews(1, 9300); len(got) != 1 || got[0].ProposedRequest != 0 || len(got[0].Runs) != 0 {
+		t.Fatalf("owner alone: %+v", got)
+	}
+	labels["jobUID"] = "job"
+	labels["jobName"] = "one"
+	labels["podUID"] = "pod"
+	add(8200, "pod_created_ms", 3000)
+	if got := n.Reviews(1, 9300)[0]; got.Incomplete != 1 || len(got.Runs[0].Pods) != 1 {
+		t.Fatalf("Pod without Job status: %+v", got)
+	}
+	delete(labels, "podUID")
+	add(8200, "created_ms", 2000)
+	add(8200, "outcome", 1)
+	labels["podUID"] = "pod"
+	add(10000, "observed_memory_bytes", 180)
+	if got := n.Reviews(1, 9300)[0]; got.MissingUsage != 1 || len(got.Runs[0].Pods) != 0 || got.ProposedRequest != 0 {
+		t.Fatalf("future Pod: %+v", got)
+	}
+}
