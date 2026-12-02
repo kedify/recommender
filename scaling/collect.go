@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -194,6 +195,19 @@ var dnsName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
 // Collect reads at most MaxOwners ScaledObjects in one authorized namespace.
 // An empty optionalName selects all owners. Skipped inventories never imply zero writers.
 func Collect(ctx context.Context, read Reader, ns, optionalName, operatorNamespace string, now func() time.Time) ([]Snapshot, error) {
+	var names []string
+	if optionalName != "" {
+		names = []string{optionalName}
+	}
+	return CollectOwners(ctx, read, ns, names, operatorNamespace, now)
+}
+
+// CollectOwners evaluates the selected owners against the full namespace writer
+// inventory. A nil selection includes all owners, subject to MaxOwners.
+func CollectOwners(ctx context.Context, read Reader, ns string, names []string, operatorNamespace string, now func() time.Time) ([]Snapshot, error) {
+	if len(names) > MaxOwners {
+		return nil, errors.New("scaling owner budget exceeded")
+	}
 	if len(ns) > 63 || !dnsName.MatchString(ns) {
 		return nil, errors.New("one namespace is required")
 	}
@@ -255,7 +269,7 @@ func Collect(ctx context.Context, read Reader, ns, optionalName, operatorNamespa
 	}
 	var out []Snapshot
 	for _, so := range sos.Items {
-		if so.Metadata.excluded() || optionalName != "" && optionalName != so.Metadata.Name {
+		if so.Metadata.excluded() || names != nil && !slices.Contains(names, so.Metadata.Name) {
 			continue
 		}
 		if len(out) == MaxOwners {

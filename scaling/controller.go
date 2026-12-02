@@ -34,7 +34,7 @@ func Findings(in Input, at time.Time) []Result {
 
 func controllerFindings(in Input, at time.Time) []Result {
 	c := in.Config
-	r := Result{Config: c, Setting: ControllerHealth, Title: "Scaling health"}
+	r := Result{Config: c, Setting: ControllerHealth, Title: "Scaling status"}
 	samples := in.Samples
 	hold := func(reason, next string) []Result { r.Reason, r.Next = reason, next; return []Result{r} }
 	if len(samples) == 0 || len(samples) > MaxSamples {
@@ -69,20 +69,29 @@ func controllerFindings(in Input, at time.Time) []Result {
 	// Require a continuous five-minute window with the explicit limit reason.
 	stableSince := last.At
 	count := 0
+	// Idle alone routinely pins a healthy workload at its minimum. Require
+	// evidence that the floor also constrained it while serving demand.
+	var earliestActive, latestActive int64
 	for i := len(samples) - 1; i >= 0; i-- {
 		s := samples[i]
 		if !s.controllerMeasured() || stableSince-s.At > MaxGap.Milliseconds() || !s.LimitCurrent || s.Limit != last.Limit || *s.Ready != *last.Ready || *s.Desired != *s.Ready || *s.Pods != *s.Ready || s.ControllerDesired == nil || *s.ControllerDesired != *s.Ready {
 			break
 		}
 		stableSince = s.At
+		if *s.Active && last.At-s.At <= 5*time.Minute.Milliseconds() {
+			if latestActive == 0 {
+				latestActive = s.At
+			}
+			earliestActive = s.At
+		}
 		count++
 	}
 	if count >= 3 && last.At-stableSince >= 5*time.Minute.Milliseconds() && c.Min < c.Max {
 		switch {
 		case last.Limit == "TooManyReplicas" && *last.Ready == c.Max:
 			add(ReplicaCeiling, "Replica ceiling", "spec.maxReplicaCount", "The HPA repeatedly requested more replicas than the maximum allows.", "Check demand, latency, downstream capacity and quota before raising the cap.", &c.Max)
-		case last.Limit == "TooFewReplicas" && c.Min > 0 && *last.Ready == c.Min:
-			add(ReplicaFloor, "Replica minimum", "spec.minReplicaCount", "The HPA repeatedly requested fewer replicas than the configured minimum.", "Check availability, disruption tolerance and cold-start requirements before lowering the minimum.", &c.Min)
+		case last.Limit == "TooFewReplicas" && c.Min > 0 && *last.Ready == c.Min && latestActive-earliestActive >= time.Minute.Milliseconds():
+			add(ReplicaFloor, "Replica minimum", "spec.minReplicaCount", "The HPA repeatedly requested fewer replicas than the configured minimum, including during active demand.", "Check availability, disruption tolerance and cold-start requirements before lowering the minimum.", &c.Min)
 		}
 	}
 	// A sustained deficit is actionable even when the trigger units are unknown.
@@ -98,7 +107,7 @@ func controllerFindings(in Input, at time.Time) []Result {
 		add(Readiness, "Replica readiness", "", "Requested replicas stayed unready for at least two minutes.", "Inspect scheduling, startup and readiness probes before changing scaling targets.", nil)
 	}
 	if c.Min > 0 && c.IdleReplicas == nil && c.CooldownExplicit {
-		add(Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", "The positive replica minimum keeps scale-to-zero disabled.", "Remove the explicit cooldown to clarify the configuration. HPA downscale stabilization still applies.", &c.CooldownSeconds)
+		add(Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", "The positive replica minimum keeps scale-to-zero disabled.", "Review removing the explicit cooldown on this ScaledObject. Check shared template variants first. HPA downscale stabilization still applies.", &c.CooldownSeconds)
 		out[len(out)-1].Remove = true
 	} else if c.Min == 0 && c.IdleReplicas == nil && c.InitialCooldown == 0 && c.TriggerCount == 1 && c.PollSeconds > 0 && c.PollSeconds <= 300 {
 		if f, ok := cooldownFinding(r, samples); ok {
