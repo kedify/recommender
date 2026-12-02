@@ -15,7 +15,7 @@ import (
 
 const (
 	Metric      = "kedify_insights_runtime_sample"
-	Version     = "runtime-guidance/v1"
+	Version     = "runtime-guidance/v2"
 	Window      = 15 * time.Minute
 	maxGap      = 90 * time.Second
 	QueryWindow = Window + maxGap
@@ -107,7 +107,10 @@ var fields = map[string]definition{
 func FromLabels(get func(string) string) Series {
 	return Series{Namespace: get("namespace"), Container: get("container"), PodUID: get("podUID"), WorkloadUID: get("workloadUID"), Revision: get("workloadRevision"), Signal: get("signal"), Source: get("source"), Device: get("deviceUUID"), Profile: get("profile")}
 }
-func Supports(signal, source string) bool { d, ok := fields[signal]; return ok && source == d.source }
+func Supports(signal, source string) bool {
+	d, ok := fields[signal]
+	return ok && (source == d.source || (source == amdDeviceMetrics && d.source == "dcgm"))
+}
 
 // Analyze returns at most one finding per runtime. Sizing and generic OOM
 // findings run independently. Duplicate series and partial inventories hold.
@@ -132,15 +135,15 @@ func Analyze(scope Scope, input []Series) []Finding {
 		if _, ok := groups[group]; !ok {
 			groups[group] = nil
 		}
-		if (s.Signal == "single_device_capacity" || s.Signal == "representative_peak") && (s.WorkloadUID != t.WorkloadUID || s.Revision != t.Release || s.Profile != "A100-SXM4-80GB") {
+		if (s.Signal == "single_device_capacity" || s.Signal == "representative_peak") && (s.WorkloadUID != t.WorkloadUID || s.Revision != t.Release || s.Profile == "") {
 			invalid[group] = true
 			continue
 		}
-		if (s.Source == "dcgm" || s.Signal == "exclusive") && (s.Device == "" || len(s.Device) > 96) {
+		if (s.Source == "dcgm" || s.Source == amdDeviceMetrics || s.Signal == "exclusive") && (s.Device == "" || len(s.Device) > 96) {
 			invalid[group] = true
 			continue
 		}
-		if def.source != s.Source || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
+		if !Supports(s.Signal, s.Source) || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
 			invalid[group] = true
 			if s.Signal == "allocation" {
 				allocationAmbiguous = true
@@ -183,7 +186,7 @@ func Analyze(scope Scope, input []Series) []Finding {
 		if !scope.Complete {
 			f.Missing = append(f.Missing, "fresh, complete revision inventory")
 		}
-		if len(scope.CurrentPods) != 1 {
+		if group == "jvm" && len(scope.CurrentPods) != 1 {
 			f.Missing = append(f.Missing, "one current worker for a numeric change")
 		}
 		if invalid[group] {
@@ -201,7 +204,7 @@ func Analyze(scope Scope, input []Series) []Finding {
 			if allocated && !allocationAmbiguous {
 				f.ResourceHours = &hours
 			}
-			evaluateGPU(&f)
+			evaluateGPU(&f, len(scope.CurrentPods))
 		} else {
 			evaluateJVM(&f, scope.MemoryLimitBytes)
 		}

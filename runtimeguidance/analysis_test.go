@@ -2,6 +2,7 @@ package runtimeguidance
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +71,141 @@ func TestGPUBounds(t *testing.T) {
 		})
 	}
 }
+
+// Use the measured Tesla T4 profile and capacity, with synthetic serving and
+// ownership inputs for the positive case.
+func t4Canary() []Series {
+	input := gpu()
+	for i := range input {
+		if input[i].Profile == "A100-SXM4-80GB" {
+			input[i].Profile = "Tesla T4"
+		}
+		for j := range input[i].Values {
+			if input[i].Signal == "framebuffer_total" {
+				input[i].Values[j].Value = 15360
+			} else if input[i].Signal == "framebuffer_used" && input[i].Device == "GPU-a" {
+				input[i].Values[j].Value = 4096
+			}
+		}
+	}
+	return input
+}
+
+func TestDedicatedNVIDIACanary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		modify   func([]Series)
+		proposal bool
+	}{
+		{"two matched Tesla T4s", func([]Series) {}, true},
+		{"unqualified hardware", func(input []Series) {
+			for i := range input {
+				if input[i].Profile == "Tesla T4" {
+					input[i].Profile = "L4"
+				}
+			}
+		}, false},
+		{"A100 trial for T4 workload", func(input []Series) { input[9].Profile = "A100-SXM4-80GB" }, false},
+		{"A100 peak for T4 workload", func(input []Series) { input[12].Profile = "A100-SXM4-80GB" }, false},
+		{"T4 capacity disagreement", func(input []Series) { input[6].Values[2].Value = 16384 }, false},
+		{"mixed qualified siblings", func(input []Series) {
+			for i, orig := range gpu() {
+				if orig.Device == "GPU-b" {
+					input[i] = orig
+				}
+			}
+		}, false},
+		{"resident idle sibling", func(input []Series) { input[5].Values[6].Value = 232.875 }, false},
+		{"AMD resource with NVIDIA canary", func(input []Series) { input[0].Profile = "amd.com/gpu" }, false},
+		{"AMD source with NVIDIA canary", func(input []Series) { input[1].Source = amdDeviceMetrics }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := t4Canary()
+			tc.modify(input)
+			f := Analyze(target(), input)[0]
+			if tc.proposal {
+				if f.State != "proposal" || f.Original != 2 || f.Proposed != 1 || !strings.Contains(f.Summary, "Tesla T4") {
+					t.Fatal(f)
+				}
+			} else if f.State != "held" || f.Proposed != 0 {
+				t.Fatal(f)
+			}
+		})
+	}
+}
+
+func TestSingleDeviceObservation(t *testing.T) {
+	for _, tc := range []struct {
+		profile     string
+		residentMiB float64
+		totalMiB    float64
+		reason      string
+	}{
+		{"A100-SXM4-80GB", 28 * 1024, 81920, "still holds framebuffer memory"},
+		{"Tesla T4", 232.875, 15360, "requires two allocated NVIDIA GPUs"},
+	} {
+		s := []Series{series("allocation", 1, ""), series("utilization", 0, "GPU-a"), series("framebuffer_used", tc.residentMiB, "GPU-a"), series("framebuffer_total", tc.totalMiB, "GPU-a")}
+		for i := 1; i < len(s); i++ {
+			s[i].Profile = tc.profile
+		}
+		f := Analyze(target(), s)[0]
+		if f.State != "held" || f.Proposed != 0 || !strings.Contains(f.Summary, tc.reason) {
+			t.Fatalf("%s: %+v", tc.profile, f)
+		}
+	}
+}
+
+func TestAMDObservations(t *testing.T) {
+	amd := func(pod, device string) []Series {
+		data := []Series{series("allocation", 1, ""), series("utilization", 0, device), series("framebuffer_used", 500, device), series("framebuffer_total", 192*1024, device)}
+		for i := range data {
+			data[i].PodUID = pod
+			data[i].Profile = "AMD Instinct MI300X"
+			data[i].Source = amdDeviceMetrics
+		}
+		data[0].Source, data[0].Profile = "kubernetes", "amd.com/gpu"
+		return data
+	}
+	for _, tc := range []struct {
+		name     string
+		input    []Series
+		workers  int
+		observed bool
+	}{
+		{"whole AMD device", amd("p", "one"), 1, true},
+		{"missing memory", amd("p", "one")[:2], 1, false},
+		{"unattributed", amd("p", ""), 1, false},
+		{"distinct workers", append(amd("p", "one"), amd("q", "two")...), 2, true},
+		{"shared UUID", append(amd("p", "one"), amd("q", "one")...), 2, false},
+		{"unobserved worker", amd("p", "one"), 2, false},
+		{"conflicting duplicate", append(amd("p", "one"), series("utilization", 10, "one")), 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := target()
+			if tc.workers == 2 {
+				scope.CurrentPods["q"] = scope.CurrentPods["p"]
+			}
+			f := Analyze(scope, tc.input)[0]
+			if (f.State == "observed") != tc.observed || f.Proposed != 0 || f.Original != 0 {
+				t.Fatal(f)
+			}
+			if tc.observed {
+				if f.ResourceHours == nil || *f.ResourceHours != .25*float64(tc.workers) {
+					t.Fatal(f.ResourceHours)
+				}
+				for _, r := range f.Readings {
+					if r.Source != "kubernetes" && r.Source != amdDeviceMetrics {
+						t.Fatal(r.Source)
+					}
+				}
+			}
+		})
+	}
+	if !Supports("utilization", amdDeviceMetrics) || Supports("exclusive", amdDeviceMetrics) || Supports("throughput", amdDeviceMetrics) {
+		t.Fatal("AMD exporter may report device gauges only")
+	}
+}
+
 func TestJVM(t *testing.T) {
 	for _, tc := range []struct {
 		name, state string

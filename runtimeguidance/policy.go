@@ -83,7 +83,26 @@ func evaluateJVM(f *Finding, specLimit float64) {
 	}
 }
 
-func evaluateGPU(f *Finding) {
+const amdDeviceMetrics = "amd-device-metrics"
+
+// Usable memory as reported by DCGM, in MiB. A model only enters this table
+// after its whole-device telemetry has been qualified. Trial evidence remains
+// specific to the workload revision and hardware profile.
+var nvidiaCanaryProfiles = map[string]struct{ minMiB, maxMiB float64 }{
+	"A100-SXM4-80GB": {78 * 1024, 82 * 1024},
+	"Tesla T4":       {15360, 15360},
+}
+
+func evaluateGPU(f *Finding, workers int) {
+	for _, r := range f.Readings {
+		if r.Source == amdDeviceMetrics || (r.Signal == "allocation" && r.Profile == "amd.com/gpu") {
+			observeAMD(f, workers)
+			return
+		}
+	}
+	if workers != 1 {
+		f.Missing = append(f.Missing, "one current worker for a numeric change")
+	}
 	allocation := require(f, "allocation", "")
 	var devices []string
 	for _, r := range f.Readings {
@@ -100,6 +119,8 @@ func evaluateGPU(f *Finding) {
 	}
 	idle, active := 0, 0
 	residentIdle := false
+	var profile string
+	var deviceMemory float64
 	for _, device := range devices {
 		u := require(f, "utilization", device)
 		used := require(f, "framebuffer_used", device)
@@ -111,11 +132,16 @@ func evaluateGPU(f *Finding) {
 		if exclusive.Min != 1 || exclusive.Max != 1 || exclusive.Profile != u.Profile {
 			f.Missing = append(f.Missing, "exclusive device assignment")
 		}
-		if u.Profile != "A100-SXM4-80GB" || used.Profile != u.Profile || total.Profile != u.Profile || total.Min < 78*1024 || total.Max > 82*1024 || total.Min != total.Max || used.Max > total.Min {
-			f.Missing = append(f.Missing, "supported dedicated A100 80 GB profile")
+		bounds, supported := nvidiaCanaryProfiles[u.Profile]
+		if !supported || used.Profile != u.Profile || total.Profile != u.Profile || total.Min < bounds.minMiB || total.Max > bounds.maxMiB || total.Min != total.Max || used.Max > total.Min {
+			f.Missing = append(f.Missing, "verified model and framebuffer capacity for dedicated NVIDIA devices")
 			continue
 		}
 
+		if profile != "" && (u.Profile != profile || total.Min != deviceMemory) {
+			f.Missing = append(f.Missing, "two identical NVIDIA device profiles and capacities")
+		}
+		profile, deviceMemory = u.Profile, total.Min
 		if used.Max >= 0.8*total.Min {
 			f.Summary = "Hold GPU count; peak framebuffer use leaves little memory headroom"
 			return
@@ -134,12 +160,17 @@ func evaluateGPU(f *Finding) {
 	throughput := require(f, "throughput", "")
 	capacity := require(f, "single_device_capacity", "")
 	peak := require(f, "representative_peak", "")
+	if (capacity.Samples > 0 && capacity.Profile != profile) || (peak.Samples > 0 && peak.Profile != profile) {
+		f.Missing = append(f.Missing, "one-device trial and demand history for the same GPU model")
+	}
+	if !residentIdle && allocation.Samples > 0 && allocation.Profile == "nvidia.com/gpu" && allocation.Min == allocation.Max && allocation.Last != 2 {
+		f.Summary = "Keep GPU count. A 2-to-1 trial requires two allocated NVIDIA GPUs"
+		return
+	}
 	if len(f.Missing) > 0 {
 		return
 	}
 	switch {
-	case allocation.Last != 2:
-		f.Summary = "Keep GPU count; the supported canary starts with two whole devices"
 	case residentIdle:
 		return
 	case idle != 1 || active != 1:
@@ -161,5 +192,64 @@ func evaluateGPU(f *Finding) {
 	f.Original = 2
 	f.Proposed = 1
 	f.Unit = "devices"
-	f.Summary = fmt.Sprintf("Canary 2 → 1 whole A100; one device unused for 15 min, %.1f requests/s covers the historical peak of %.1f", capacity.Min, peak.Max)
+	f.Summary = fmt.Sprintf("Canary 2 → 1 whole %s GPUs. One device was unused for 15 min and %.1f requests/s covers the historical peak of %.1f", profile, capacity.Min, peak.Max)
+}
+
+// AMD observations retain their source and device identity. A dedicated NVIDIA
+// trial, even in the same workload, cannot authorize a change to an AMD GPU.
+func observeAMD(f *Finding, workers int) {
+	f.Summary = "Review AMD GPU allocation, activity and memory"
+	owners := make(map[string]string)
+	observedPods := 0
+	// Analyze sorts by Pod UID first. Check each container's allocation against
+	// its own UUIDs, including when a workload has several current replicas.
+	for rows := f.Readings; len(rows) > 0; {
+		uid := rows[0].PodUID
+		end := 1
+		for end < len(rows) && rows[end].PodUID == uid {
+			end++
+		}
+		pod := Finding{At: f.At, Readings: rows[:end]}
+		rows = rows[end:]
+		observedPods++
+		allocation := require(&pod, "allocation", "")
+		if allocation.Profile != "amd.com/gpu" {
+			pod.Missing = append(pod.Missing, "whole AMD GPU allocation")
+		}
+		var devices []string
+		for _, r := range pod.Readings {
+			if r.Source == "dcgm" {
+				pod.Missing = append(pod.Missing, "consistent GPU vendor for allocation and telemetry")
+			}
+			if r.Source == amdDeviceMetrics && !slices.Contains(devices, r.Device) {
+				devices = append(devices, r.Device)
+			}
+		}
+		if len(devices) == 0 || allocation.Min != allocation.Max || allocation.Last != float64(len(devices)) {
+			pod.Missing = append(pod.Missing, "one attributed AMD device UUID per allocated GPU")
+		}
+		for _, device := range devices {
+			if previous := owners[device]; previous != "" && previous != uid {
+				pod.Missing = append(pod.Missing, "unambiguous AMD device ownership")
+			}
+			owners[device] = uid
+			u := require(&pod, "utilization", device)
+			used := require(&pod, "framebuffer_used", device)
+			total := require(&pod, "framebuffer_total", device)
+			if u.Profile == "" || u.Profile != used.Profile || u.Profile != total.Profile || total.Min <= 0 || total.Min != total.Max || used.Max > total.Min {
+				pod.Missing = append(pod.Missing, "consistent AMD model and memory capacity")
+			}
+		}
+		for _, missing := range pod.Missing {
+			if !slices.Contains(f.Missing, missing) {
+				f.Missing = append(f.Missing, missing)
+			}
+		}
+	}
+	if observedPods != workers {
+		f.Missing = append(f.Missing, "AMD observations for all current workers")
+	}
+	if len(f.Missing) == 0 {
+		f.State = "observed"
+	}
 }
