@@ -31,3 +31,31 @@ func TestNativeKeepsPrunedPodFactsAndDeduplicatesUpdates(t *testing.T) {
 		t.Fatalf("pruned Pod: %+v", p)
 	}
 }
+
+func TestConflictingJobIdentityUsesLatestSnapshotOnce(t *testing.T) {
+	for i := range 40 {
+		var n Native
+		labels := map[string]string{"namespace": "ns", "workloadKind": "ScaledJob", "workloadName": "worker", "workloadUID": "parent", "container": "app", "release": "current", "input": "small"}
+		add := func(at int64, k string, v float64) { labels["observation"] = k; n.Add(labels, at, v) }
+		add(9000, "current_request_bytes", 80)
+		add(9000, "complete_since_ms", 100)
+		labels["jobUID"] = "job"
+		labels["jobName"] = "one"
+		for j := range 2 {
+			older := (i+j)%2 == 0
+			at := int64(8000)
+			labels["release"] = "current"
+			if older {
+				at = 6000
+				labels["release"] = "old"
+			}
+			add(at, "created_ms", 2000)
+			add(at, "outcome", 3)
+			add(at, "end_ms", 5500)
+		}
+		got := n.Reviews(1, 9300)[0]
+		if len(got.Runs) != 1 || got.Failed != 1 || got.OtherRevisions != 0 || got.Runs[0].ObservedAt != 8000 || got.ProposedRequest != 0 {
+			t.Fatalf("conflicting execution: %+v", got)
+		}
+	}
+}

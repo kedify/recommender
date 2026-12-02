@@ -84,7 +84,7 @@ func (f fields) has(keys ...string) bool {
 
 func (r record) run(k recordKey) Run {
 	f := r.job.values
-	run := Run{Cohort: k.Cohort, UID: k.job, Name: k.name, Created: f["created_ms"], End: f["end_ms"], Active: f["active_job"] == 1, Eligible: f["single_execution"] == 1 && f.has("failed_pods", "succeeded_pods", "active_job"),
+	run := Run{ObservedAt: r.job.at, Cohort: k.Cohort, UID: k.job, Name: k.name, Created: f["created_ms"], End: f["end_ms"], Active: f["active_job"] == 1, Eligible: f["single_execution"] == 1 && f.has("failed_pods", "succeeded_pods", "active_job"),
 		FailedPods: int(f["failed_pods"]), SucceededPods: int(f["succeeded_pods"]), DeadlineSeconds: f["deadline_seconds"], Request: f["request_bytes"], Limit: f["limit_bytes"], CPURequestMilli: f["cpu_request_milli"]}
 	switch f["outcome"] {
 	case 1:
