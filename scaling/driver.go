@@ -271,16 +271,21 @@ func driverFinding(in Input, issue string) Result {
 			return r
 		}
 	}
-	// Consecutive observed selections only. A collection gap begins a new period.
-	var periods []DriverPeriod
-	for _, s := range samples {
+	// Walk back only as far as the eight most recent observed periods.
+	for i := len(samples) - 1; i >= 0; i-- {
+		s := samples[i]
 		idx := driverIndex(cfg, s)
-		if len(periods) == 0 || periods[len(periods)-1].Selection != idx || s.At-periods[len(periods)-1].To > MaxGap.Milliseconds() {
-			periods = append(periods, DriverPeriod{From: s.At, Selection: idx})
+		n := len(r.DriverHistory)
+		if n > 0 && r.DriverHistory[n-1].Selection == idx && r.DriverHistory[n-1].From-s.At <= MaxGap.Milliseconds() {
+			r.DriverHistory[n-1].From = s.At
+			continue
 		}
-		periods[len(periods)-1].To = s.At
+		if n == 8 {
+			break
+		}
+		r.DriverHistory = append(r.DriverHistory, DriverPeriod{From: s.At, To: s.At, Selection: idx})
 	}
-	r.DriverHistory = periods[max(0, len(periods)-8):]
+	slices.Reverse(r.DriverHistory)
 	if issue != "" {
 		return r
 	}

@@ -313,12 +313,11 @@ func CollectOwners(ctx context.Context, read Reader, ns string, names []string, 
 		snap := Snapshot{Config: c}
 		if !complete {
 			snap.Sample.ControllerIssue = "Controller inventory is incomplete"
-			snap.Sample.Issue = snap.Sample.ControllerIssue
-			snap.Sample.DriverSelection, snap.Sample.DriverReadings = 0, nil
 		} else {
 			snap.Sample.ControllerIssue = observe(ctx, read, &snap, so, sos.Items, hpas.Items, kpas.Items, now)
 		}
 		if snap.Sample.ControllerIssue != "" {
+			snap.Sample.DriverSelection, snap.Sample.DriverReadings = 0, nil
 			snap.Sample.Issue = snap.Sample.ControllerIssue
 		}
 		snap.Sample.ReadStart = readStart

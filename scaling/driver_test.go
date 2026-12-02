@@ -125,3 +125,46 @@ func TestDriverHistoryAndWire(t *testing.T) {
 		}
 	}
 }
+
+func TestThreeTriggersValidateAllMetricsWithOneSelectionSample(t *testing.T) {
+	so, h := driverPair(t)
+	so.Spec.Triggers = append(so.Spec.Triggers, trigger{Type: "memory", MetricType: "Utilization", Metadata: map[string]string{"value": "60"}})
+	so.Status.ResourceMetricNames = append(so.Status.ResourceMetricNames, "memory")
+	so.Status.TriggersTypes = "redis,cpu,memory"
+	var spec, current metric
+	if err := json.Unmarshal([]byte(`{"type":"Resource","resource":{"name":"memory","target":{"type":"Utilization","averageUtilization":60}}}`), &spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"type":"Resource","resource":{"name":"memory","current":{"averageUtilization":20}}}`), &current); err != nil {
+		t.Fatal(err)
+	}
+	h.Spec.Metrics = append(h.Spec.Metrics, spec)
+	h.Status.CurrentMetrics = append(h.Status.CurrentMetrics, current)
+	cfg, selected, reads := observeDrivers(so, h)
+	if cfg.Issue != "" || selected != 2 || reads != nil {
+		t.Fatal(cfg, selected, reads)
+	}
+	h.Status.CurrentMetrics[2].Resource.Current.AverageUtilization = nil
+	_, selected, _ = observeDrivers(so, h)
+	if selected != driverIncomplete {
+		t.Fatalf("incomplete competitor gave selection %d", selected)
+	}
+}
+
+func TestDriverHistoryBoundsAndSplitsCollectionsAcrossGaps(t *testing.T) {
+	so, h := driverPair(t)
+	cfg, _, reads := observeDrivers(so, h)
+	in := genericInput()
+	in.Config.Driver = cfg
+	in.Samples = nil
+	for i := range 10 {
+		in.Samples = append(in.Samples, Sample{At: int64(i+1) * 1000, DriverSelection: 1 + i%2, DriverReadings: reads})
+	}
+	last := in.Samples[9]
+	last.At += MaxGap.Milliseconds() + 1
+	in.Samples = append(in.Samples, last)
+	history := driverFinding(in, "").DriverHistory
+	if len(history) != 8 || history[0].From != 4000 || history[6].To != 10000 || history[7].From != last.At || history[6].Selection != history[7].Selection {
+		t.Fatal(history)
+	}
+}
