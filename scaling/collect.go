@@ -399,6 +399,7 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 		switch reason := conditionReason(selected.Status.Conditions, "ScalingLimited"); reason {
 		case "TooManyReplicas", "TooFewReplicas":
 			s.Sample.Limit = reason
+			s.Sample.LimitCurrent = conditionReason(selected.Status.Conditions, "AbleToScale") == "ReadyForNewScale"
 		}
 	}
 	if c.RedisExtension {

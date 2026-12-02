@@ -17,7 +17,7 @@ func TestReplicaBoundNeedsExplicitLimit(t *testing.T) {
 		min, ready  int
 		want        string
 	}{
-		{"floor", "TooFewReplicas", 2, 2, ReplicaFloor}, {"cap", "TooManyReplicas", 2, 6, ReplicaCeiling},
+		{"floor", "TooFewReplicas", 2, 2, ReplicaFloor}, {"cap", "TooManyReplicas", 2, 6, ReplicaCeiling}, {"stabilized ceiling", "TooManyReplicas", 2, 6, ""},
 		{"default HPA one", "TooFewReplicas", 0, 1, ""}, {"at cap alone", "", 2, 6, ""}, {"pinned", "TooManyReplicas", 6, 6, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -26,6 +26,7 @@ func TestReplicaBoundNeedsExplicitLimit(t *testing.T) {
 			for i := 100; i <= 400; i += 30 {
 				s := controllerSample(int64(i), true, int64(i), tc.ready, tc.ready)
 				s.Limit = tc.limit
+				s.LimitCurrent = tc.name != "stabilized ceiling"
 				in.Samples = append(in.Samples, s)
 			}
 			fs := Findings(in, time.Unix(400, 0))
@@ -121,6 +122,29 @@ func TestCooldownHoldoutAndTelemetry(t *testing.T) {
 			}
 			if got && (*fs[0].Proposed != 34 || fs[0].Episodes != 3 || fs[0].WaitLowerBoundMillis <= 8000) {
 				t.Fatal(fs[0])
+			}
+		})
+	}
+}
+
+func TestQuickReturnAndCoverageGapInvalidateCooldown(t *testing.T) {
+	for _, mode := range []string{"fast return", "collection gap"} {
+		t.Run(mode, func(t *testing.T) {
+			in := cooldownHistory([]int{26, 28, 28, 28})
+			end := in.Samples[len(in.Samples)-1].At
+			for i := range in.Samples {
+				s := &in.Samples[i]
+				if mode == "fast return" && s.At >= end-18000 && *s.Active {
+					s.Ready = pointer(1)
+				}
+				if mode == "collection gap" && s.At >= end-56000 && s.At < end-52000 {
+					s.ControllerIssue = "Controller inventory is incomplete"
+				}
+			}
+			for _, f := range Findings(in, time.UnixMilli(end)) {
+				if f.Proposed != nil {
+					t.Fatalf("unjustified proposal after %s", mode)
+				}
 			}
 		})
 	}

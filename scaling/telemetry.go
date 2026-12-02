@@ -50,6 +50,9 @@ func Readings(snapshot Snapshot) []Reading {
 		out = append(out, controller)
 	}
 	add := func(field string, v float64) { r := base; r.Field = field; r.Value = v; out = append(out, r) }
+	if s.LimitCurrent && s.Limit != "" {
+		add("limit_current", 1)
+	}
 	if s.ReadStart > 0 {
 		add("read_start_ms", float64(s.ReadStart))
 	}
@@ -130,6 +133,8 @@ func Histories(rows []Reading) ([]Input, error) {
 			}
 		case "state":
 			s.Issue = r.Issue
+		case "limit_current":
+			s.LimitCurrent = r.Value == 1
 		case "read_start_ms":
 			s.ReadStart = int64(r.Value)
 		case "last_active_ms":

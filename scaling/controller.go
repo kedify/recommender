@@ -71,7 +71,7 @@ func controllerFindings(in Input, at time.Time) []Result {
 	count := 0
 	for i := len(samples) - 1; i >= 0; i-- {
 		s := samples[i]
-		if !s.controllerMeasured() || stableSince-s.At > MaxGap.Milliseconds() || s.Limit != last.Limit || *s.Ready != *last.Ready || *s.Desired != *s.Ready || *s.Pods != *s.Ready || s.ControllerDesired == nil || *s.ControllerDesired != *s.Ready {
+		if !s.controllerMeasured() || stableSince-s.At > MaxGap.Milliseconds() || !s.LimitCurrent || s.Limit != last.Limit || *s.Ready != *last.Ready || *s.Desired != *s.Ready || *s.Pods != *s.Ready || s.ControllerDesired == nil || *s.ControllerDesired != *s.Ready {
 			break
 		}
 		stableSince = s.At
@@ -146,7 +146,7 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 			precedingZero = false
 		}
 		// Both kube timestamps are wall clocks. Bound source precision and skew.
-		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() || active && s.At-s.LastActive > int64(c.PollSeconds)*1000+clockSkew.Milliseconds()*2 {
+		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() || active && s.ReadStart-s.LastActive > int64(c.PollSeconds)*1000+clockSkew.Milliseconds()*2 {
 			reset()
 			continue
 		}
