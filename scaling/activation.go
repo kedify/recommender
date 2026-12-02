@@ -88,10 +88,11 @@ type Input struct {
 }
 
 type Result struct {
-	Setting  string `json:"setting,omitempty"`
-	Title    string `json:"title,omitempty"`
-	Original *int   `json:"original,omitempty"`
-	Remove   bool   `json:"remove,omitempty"`
+	WaitLowerBoundMillis int64  `json:"waitLowerBoundMillis,omitempty"`
+	Setting              string `json:"setting,omitempty"`
+	Title                string `json:"title,omitempty"`
+	Original             *int   `json:"original,omitempty"`
+	Remove               bool   `json:"remove,omitempty"`
 
 	WakeUpperBoundSeconds int64  `json:"wakeUpperBoundSeconds,omitempty"`
 	Config                Config `json:"config"`

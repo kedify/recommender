@@ -117,30 +117,44 @@ func (s Sample) controllerMeasured() bool {
 // candidate. Every subsequent return independently tests that candidate.
 func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 	c := r.Config
-	var warm, inactive, zero, waking, sawZero, sawActive bool
+	var warm, inactive, zero, waking, precedingZero bool
+	var coldActivations int
 	var anchor, start, lastUnready, previous int64
 	var episodes, candidate, shortest, longest int
-	valid := true
+	block := ""
+	reset := func() {
+		warm, inactive, zero, waking, precedingZero = false, false, false, false, false
+		episodes, candidate, shortest, longest = 0, 0, 0, 0
+		r.WaitLowerBoundMillis, r.WaitLowerBoundSeconds = 0, 0
+		block = ""
+	}
 	for _, s := range samples {
 		timed := s.controllerMeasured() && s.ReadStart > 0 && s.ReadStart <= s.At && s.At-s.ReadStart <= MaxGap.Milliseconds()
 		if !timed || previous != 0 && s.At-previous > min(MaxGap.Milliseconds(), int64(max(10, c.PollSeconds*2))*1000) {
-			warm, inactive, zero, waking = false, false, false, false
+			reset()
 		}
 		previous = s.At
 		if !timed {
 			continue
 		}
 		active := *s.Active
-		sawZero = sawZero || !active && *s.Pods == 0 && *s.Desired == 0
-		sawActive = sawActive || active
+		if !active && *s.Pods == 0 && *s.Desired == 0 {
+			precedingZero = true
+		}
+		if precedingZero && active {
+			coldActivations++
+			precedingZero = false
+		}
 		// Both kube timestamps are wall clocks. Bound source precision and skew.
 		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() || active && s.At-s.LastActive > int64(c.PollSeconds)*1000+clockSkew.Milliseconds()*2 {
-			warm, inactive, zero, waking = false, false, false, false
+			reset()
 			continue
 		}
 		if warm && inactive && active && !zero && *s.Ready == 0 {
-			// Increasing cooldown cannot repair an already-warm readiness failure.
-			valid = false
+			block = "A worker lost readiness while already warm. Check the workload before tuning cooldown."
+		}
+		if zero && active && *s.Ready > 0 {
+			block = "A worker was ready by the first activation observation. Measure that return more closely."
 		}
 		if waking {
 			if active && *s.Ready == 0 {
@@ -150,7 +164,7 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 			if active && *s.Ready > 0 {
 				episodes++
 				gap := int((start-anchor+999)/1000) + c.PollSeconds + int(clockSkew.Seconds())
-				missed := (lastUnready - start) / 1000
+				missed := max(int64(0), lastUnready-start)
 				if episodes == 1 || gap < shortest {
 					shortest = gap
 				}
@@ -159,14 +173,18 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 					// Round upward in whole polls with one additional poll of sampling margin.
 					candidate = max(candidate, ((gap+c.PollSeconds-1)/c.PollSeconds+1)*c.PollSeconds)
 				} else if gap > candidate {
-					valid = false
+					block = "A later idle gap exceeded the candidate. Collect more returns before changing cooldown."
 				}
-				if missed <= int64(c.ReadyWithin) {
-					valid = false
+				if missed <= int64(c.ReadyWithin)*1000 {
+					block = "The observations do not establish a readiness-objective miss on every cold return."
 				}
-				if episodes == 1 || missed < r.WaitLowerBoundSeconds {
-					r.WaitLowerBoundSeconds = missed
+				if episodes == 1 || missed < r.WaitLowerBoundMillis {
+					r.WaitLowerBoundMillis = missed
+					r.WaitLowerBoundSeconds = missed / 1000
 				}
+			}
+			if !active {
+				block = "Demand ended before readiness recovery was observed."
 			}
 			waking, zero, warm, inactive = false, false, false, false
 		}
@@ -196,7 +214,7 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 			warm, zero = false, false
 		}
 	}
-	if episodes == 0 && (!sawZero || !sawActive || c.ReadyWithin <= 0) {
+	if episodes == 0 && (coldActivations < 2 || c.ReadyWithin <= 0) {
 		return Result{}, false
 	}
 	r.Setting, r.Title, r.Field, r.Original = Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", &c.CooldownSeconds
@@ -205,16 +223,25 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 	if episodes == 0 {
 		r.Reason = "The scale-to-zero and readiness sequence is incomplete."
 	}
-	r.Next = "Collect two returns and a separate confirming return. Set the readiness objective and extra idle-time budget."
-	if episodes < 3 || c.ReadyWithin <= 0 || c.ReadyWithin > 86400 || c.ExtraIdle <= 0 || c.ExtraIdle > 3600 {
-		return r, true
+	switch {
+	case c.ReadyWithin <= 0 || c.ReadyWithin > 86400:
+		r.Next = "Set the acceptable time from activation to a ready worker."
+	case c.ExtraIdle <= 0 || c.ExtraIdle > 3600:
+		r.Next = "Set the extra idle time the workload can afford per return."
+	case episodes < 3:
+		r.Next = "Observe two comparable cold returns and one later confirming return."
+	case waking:
+		r.Next = "Wait for the current activation to reach readiness."
+	case block != "":
+		r.Next = block
+	case longest-shortest > max(c.PollSeconds*2, 5):
+		r.Next = "Idle gaps vary too much for one cooldown. Review a warm minimum if every arrival needs a ready worker."
+	case candidate <= c.CooldownSeconds || candidate-c.CooldownSeconds > c.ExtraIdle:
+		r.Next = fmt.Sprintf("The measured gaps need %ds of cooldown. The configured extra idle-time budget is %ds.", candidate, c.ExtraIdle)
+	default:
+		r.Proposed = pointer(candidate)
+		r.Reason = fmt.Sprintf("Across %d returns, workers stayed unready for at least %s against the %ds readiness objective.", episodes, time.Duration(r.WaitLowerBoundMillis)*time.Millisecond, c.ReadyWithin)
+		r.Next = fmt.Sprintf("Keep the last worker warm for up to %ds longer per idle period. Review the extra idle cost.", candidate-c.CooldownSeconds)
 	}
-	if !valid || longest-shortest > max(c.PollSeconds*2, 5) || candidate <= c.CooldownSeconds || candidate-c.CooldownSeconds > c.ExtraIdle {
-		r.Next = "Return times, readiness delays or extra idle time do not support a bounded change."
-		return r, true
-	}
-	r.Proposed = pointer(candidate)
-	r.Reason = fmt.Sprintf("Across %d returns, workers stayed unready for at least %ds with a %ds readiness objective.", episodes, r.WaitLowerBoundSeconds, c.ReadyWithin)
-	r.Next = fmt.Sprintf("Keep the last worker warm for up to %ds longer per idle period. Review the extra idle cost.", candidate-c.CooldownSeconds)
 	return r, true
 }
