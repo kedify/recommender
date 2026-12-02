@@ -37,6 +37,18 @@ func Readings(snapshot Snapshot) []Reading {
 	state.Issue = s.Issue
 	state.Value = 1
 	out := []Reading{info, state}
+	if c.ControllerEvidence {
+		controller := base
+		controller.Field = "controller_state"
+		controller.Issue = s.ControllerIssue
+		switch s.Limit {
+		case "TooManyReplicas":
+			controller.Value = 1
+		case "TooFewReplicas":
+			controller.Value = -1
+		}
+		out = append(out, controller)
+	}
 	add := func(field string, v float64) { r := base; r.Field = field; r.Value = v; out = append(out, r) }
 	if s.LastActive > 0 {
 		add("last_active_ms", float64(s.LastActive))
@@ -102,6 +114,17 @@ func Histories(rows []Reading) ([]Input, error) {
 			if len(r.Config) > 4096 || configID([]byte(r.Config)) != r.Key || json.Unmarshal([]byte(r.Config), &e.s.Config) != nil || e.s.Config.Namespace != r.Namespace || e.s.Config.Owner != r.Owner {
 				return nil, fmt.Errorf("invalid scaler identity")
 			}
+		case "controller_state":
+			s.ControllerIssue = r.Issue
+			switch r.Value {
+			case 1:
+				s.Limit = "TooManyReplicas"
+			case -1:
+				s.Limit = "TooFewReplicas"
+			case 0:
+			default:
+				return nil, fmt.Errorf("invalid scaling limit")
+			}
 		case "state":
 			s.Issue = r.Issue
 		case "last_active_ms":
@@ -142,6 +165,9 @@ func Histories(rows []Reading) ([]Input, error) {
 		}
 		if !e.fields["state"] {
 			e.s.Sample.Issue = "Missing scaler state"
+		}
+		if e.s.Config.ControllerEvidence && !e.fields["controller_state"] {
+			e.s.Sample.ControllerIssue = "Missing controller state"
 		}
 		g := [2]string{k.ns, k.name}
 		groups[g] = append(groups[g], e.s)

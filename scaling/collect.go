@@ -11,7 +11,6 @@ import (
 	"math"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -255,9 +254,6 @@ func Collect(ctx context.Context, read Reader, ns, optionalName, operatorNamespa
 	}
 	var out []Snapshot
 	for _, so := range sos.Items {
-		if optionalName == "" && !slices.ContainsFunc(so.Spec.Triggers, func(t trigger) bool { return t.Type == "redis" }) {
-			continue
-		}
 		if so.Metadata.excluded() || optionalName != "" && optionalName != so.Metadata.Name {
 			continue
 		}
@@ -265,11 +261,18 @@ func Collect(ctx context.Context, read Reader, ns, optionalName, operatorNamespa
 			return nil, errors.New("scaling owner budget exceeded")
 		}
 		c := Config{OperatorUID: opUID, Namespace: ns, Owner: so.Metadata.Name, OwnerUID: so.Metadata.UID, Generation: so.Metadata.Generation, Target: so.Spec.ScaleTargetRef.Name}
+		c.ControllerEvidence = true
+		c.TriggerCount = len(so.Spec.Triggers)
+		c.RedisExtension = len(so.Spec.Triggers) == 1 && so.Spec.Triggers[0].Type == "redis" && so.Spec.Triggers[0].Metadata["activationListLength"] == "1"
 		snap := Snapshot{Config: c}
 		if !complete {
-			snap.Sample.Issue = "Controller inventory is incomplete"
+			snap.Sample.ControllerIssue = "Controller inventory is incomplete"
+			snap.Sample.Issue = snap.Sample.ControllerIssue
 		} else {
-			snap.Sample.Issue = observe(ctx, read, &snap, so, sos.Items, hpas.Items, kpas.Items, now)
+			snap.Sample.ControllerIssue = observe(ctx, read, &snap, so, sos.Items, hpas.Items, kpas.Items, now)
+		}
+		if snap.Sample.ControllerIssue != "" {
+			snap.Sample.Issue = snap.Sample.ControllerIssue
 		}
 		snap.Sample.At = now().UnixMilli()
 		if snap.Sample.Issue != "excluded" {
@@ -331,7 +334,7 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 		return "Verify scaling-group ownership"
 	}
 	if c.ControllerKind != "HorizontalPodAutoscaler" {
-		if issue := observePods(ctx, read, s); issue != "" {
+		if _, issue := observeTarget(ctx, read, s); issue != "" {
 			return issue
 		}
 		return "Verify the KPA version and effective defaults"
@@ -359,6 +362,51 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 		}
 	}
 	c.WaitSeconds, _ = strconv.Atoi(so.Metadata.Annotations["insights.kedify.io/queue-wait-seconds"])
+	c.IdleReplicas = so.Spec.IdleReplicaCount
+	c.InitialCooldown = value(so.Spec.InitialCooldownPeriod, 0)
+	c.CooldownExplicit = so.Spec.CooldownPeriod != nil
+	c.ReadyWithin, _ = strconv.Atoi(so.Metadata.Annotations["insights.kedify.io/ready-within-seconds"])
+	c.ExtraIdle, _ = strconv.Atoi(so.Metadata.Annotations["insights.kedify.io/max-extra-idle-seconds"])
+	if value(selected.Spec.MaxReplicas, 0) != c.Max || value(selected.Spec.MinReplicas, 1) != max(c.Min, 1) {
+		return "Generated settings differ from the owner"
+	}
+	d, issue := observeTarget(ctx, read, s)
+	if issue != "" {
+		return issue
+	}
+	if status(so.Status.Conditions, "Ready") != "True" || status(so.Status.Conditions, "Fallback") != "False" || status(so.Status.Conditions, "Paused") != "False" || status(selected.Status.Conditions, "AbleToScale") != "True" {
+		return "Controller is unhealthy, paused or in fallback"
+	}
+	for _, h := range so.Status.Health {
+		if h.NumberOfFailures != 0 || h.Status == "Failing" {
+			return "Trigger reports scaler errors"
+		}
+	}
+	active := status(so.Status.Conditions, "Active")
+	if active != "True" && active != "False" {
+		return "Trigger activation is unknown"
+	}
+	if status(selected.Status.Conditions, "ScalingActive") != "True" && conditionReason(selected.Status.Conditions, "ScalingActive") != "ScalingDisabled" {
+		return "Autoscaler metric check is failing"
+	}
+	s.Sample.Active = pointer(active == "True")
+	if so.Status.LastActiveTime != nil {
+		s.Sample.LastActive = so.Status.LastActiveTime.UnixMilli()
+	}
+	if status(selected.Status.Conditions, "ScalingActive") == "True" && status(selected.Status.Conditions, "ScalingLimited") == "True" {
+		switch reason := conditionReason(selected.Status.Conditions, "ScalingLimited"); reason {
+		case "TooManyReplicas", "TooFewReplicas":
+			s.Sample.Limit = reason
+		}
+	}
+	if c.RedisExtension {
+		s.Sample.Issue = observeRedis(ctx, read, s, so, selected, d, now)
+	}
+	return ""
+}
+
+func observeRedis(ctx context.Context, read Reader, s *Snapshot, so object, selected controller, d deployment, now func() time.Time) string {
+	c := &s.Config
 	if len(so.Spec.Triggers) != 1 || so.Spec.Triggers[0].Type != "redis" || so.Spec.Triggers[0].UseCachedMetrics || len(so.Spec.Advanced.ScalingModifiers) > 0 || len(so.Spec.Fallback) > 0 && string(so.Spec.Fallback) != "null" || so.Spec.IdleReplicaCount != nil || value(so.Spec.InitialCooldownPeriod, 0) > 0 {
 		return "Verify trigger mapping, cache and fallback"
 	}
@@ -384,25 +432,6 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 		return "Generated settings differ from the owner"
 	}
 	c.Mapped = true
-	if status(so.Status.Conditions, "Ready") != "True" || status(so.Status.Conditions, "Fallback") != "False" || status(so.Status.Conditions, "Paused") != "False" || status(selected.Status.Conditions, "AbleToScale") != "True" {
-		return "Controller is unhealthy, paused or in fallback"
-	}
-	for _, h := range so.Status.Health {
-		if h.NumberOfFailures != 0 || h.Status == "Failing" {
-			return "Trigger reports scaler errors"
-		}
-	}
-	active := status(so.Status.Conditions, "Active")
-	if active != "True" && active != "False" {
-		return "Trigger activation is unknown"
-	}
-	if status(selected.Status.Conditions, "ScalingActive") != "True" && conditionReason(selected.Status.Conditions, "ScalingActive") != "ScalingDisabled" {
-		return "Autoscaler metric check is failing"
-	}
-	s.Sample.Active = pointer(active == "True")
-	if so.Status.LastActiveTime != nil {
-		s.Sample.LastActive = so.Status.LastActiveTime.UnixMilli()
-	}
 	for _, m := range selected.Status.CurrentMetrics {
 		if status(selected.Status.Conditions, "ScalingActive") == "True" && m.Type == "External" && m.External != nil && m.External.Metric.Name == c.Metric {
 			if v := quantity(m.External.Current.AverageValue); v >= 0 {
@@ -410,7 +439,7 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 			}
 		}
 	}
-	if issue := observePods(ctx, read, s); issue != "" {
+	if issue := observePods(ctx, read, s, d); issue != "" {
 		return issue
 	}
 	var raw struct {
@@ -442,14 +471,14 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	return ""
 }
 
-func observePods(ctx context.Context, read Reader, s *Snapshot) string {
+func observeTarget(ctx context.Context, read Reader, s *Snapshot) (deployment, string) {
 	c := &s.Config
 	var d deployment
 	if err := read(ctx, path(appsAPI, c.Namespace, "deployments/"+url.PathEscape(c.Target)), &d); err != nil || d.Metadata.DeletionTimestamp != nil || d.Metadata.UID == "" {
-		return "Workload target is missing or unreadable"
+		return d, "Workload target is missing or unreadable"
 	}
 	if d.Metadata.excluded() {
-		return "excluded"
+		return d, "excluded"
 	}
 	for _, mf := range d.Metadata.ManagedFields {
 		if _, ok := mf.FieldsV1["f:spec"]["f:replicas"]; !ok {
@@ -458,14 +487,24 @@ func observePods(ctx context.Context, read Reader, s *Snapshot) string {
 		switch mf.Manager {
 		case "keda", "horizontal-pod-autoscaler", "kube-controller-manager", "kubectl-create":
 		default:
-			return "Another field manager owns workload replicas"
+			return d, "Another field manager owns workload replicas"
 		}
 	}
 	c.TargetUID = d.Metadata.UID
 	c.Release = d.Metadata.Annotations["deployment.kubernetes.io/revision"]
 	if c.Release == "" || len(d.Spec.Selector.MatchLabels) == 0 || len(d.Spec.Selector.MatchExpressions) > 0 {
-		return "Rollout or workload revision is unresolved"
+		return d, "Rollout or workload revision is unresolved"
 	}
+	if d.Metadata.Generation != d.Status.ObservedGeneration || d.Status.UpdatedReplicas != d.Status.Replicas {
+		return d, "Rollout or workload revision is unresolved"
+	}
+	s.Sample.Desired = d.Spec.Replicas
+	s.Sample.Ready = pointer(d.Status.ReadyReplicas)
+	s.Sample.Pods = pointer(d.Status.Replicas)
+	return d, ""
+}
+func observePods(ctx context.Context, read Reader, s *Snapshot, d deployment) string {
+	c := &s.Config
 	var parts []string
 	for k, v := range d.Spec.Selector.MatchLabels {
 		parts = append(parts, k+"="+v)

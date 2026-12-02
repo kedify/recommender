@@ -20,6 +20,15 @@ const (
 // trigger settings are authoritative only with this flag. ControllerMin and
 // ControllerMax carry separately observed values, including for a KPA.
 type Config struct {
+	TriggerCount       int  `json:"triggerCount,omitempty"`
+	ControllerEvidence bool `json:"controllerEvidence,omitempty"`
+	RedisExtension     bool `json:"redisExtension,omitempty"`
+	CooldownExplicit   bool `json:"cooldownExplicit,omitempty"`
+	IdleReplicas       *int `json:"idleReplicas,omitempty"`
+	InitialCooldown    int  `json:"initialCooldown,omitempty"`
+	ReadyWithin        int  `json:"readyWithinSeconds,omitempty"`
+	ExtraIdle          int  `json:"maxExtraIdleSeconds,omitempty"`
+
 	ControllerGeneration int64  `json:"controllerGeneration,omitempty"`
 	ControllerAPIVersion string `json:"controllerAPIVersion,omitempty"`
 	ControllerMin        *int   `json:"controllerMin,omitempty"`
@@ -53,6 +62,9 @@ type Config struct {
 }
 
 type Sample struct {
+	ControllerIssue string `json:"controllerIssue,omitempty"`
+	Limit           string `json:"limit,omitempty"`
+
 	ControllerDesired *int     `json:"controllerDesired,omitempty"`
 	LastActive        int64    `json:"lastActive,omitempty"`
 	At                int64    `json:"at"`
@@ -74,6 +86,11 @@ type Input struct {
 }
 
 type Result struct {
+	Setting  string `json:"setting,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Original *int   `json:"original,omitempty"`
+	Remove   bool   `json:"remove,omitempty"`
+
 	WakeUpperBoundSeconds int64  `json:"wakeUpperBoundSeconds,omitempty"`
 	Config                Config `json:"config"`
 	Field                 string `json:"field,omitempty"`
