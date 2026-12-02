@@ -48,6 +48,7 @@ type Pod struct {
 }
 type Run struct {
 	Cohort
+	ObservedAt      int64  `json:"observedAt,omitempty"`
 	UID             string `json:"uid"`
 	Name            string `json:"name"`
 	Created         int64  `json:"created"`
@@ -109,6 +110,7 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 	supported := proposal > owner.Request && owner.Request > 0 && owner.Request <= 1<<50
 	seen := map[string]bool{}
 	mixedInput := false
+	conflictingIdentity := false
 	var completedWork *int64
 	mixedWork := false
 	ordered := slices.Clone(runs)
@@ -116,14 +118,14 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 		if o := cmp.Compare(b.Created, a.Created); o != 0 {
 			return o
 		}
-		return cmp.Compare(a.UID, b.UID)
+		return cmp.Or(cmp.Compare(a.UID, b.UID), cmp.Compare(b.ObservedAt, a.ObservedAt), cmp.Compare(a.Release, b.Release), cmp.Compare(a.Input, b.Input), cmp.Compare(a.Name, b.Name))
 	})
 	for _, run := range ordered {
 		if run.End != 0 && run.End < start || run.Created > at {
 			continue
 		}
 		if run.UID == "" || seen[run.UID] {
-			supported = false
+			conflictingIdentity = true
 			continue
 		}
 		seen[run.UID] = true
@@ -193,6 +195,8 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 		r.Reason = "Investigate the failed execution and its Pod attempts before changing the memory request."
 	case r.Incomplete > 0:
 		r.Reason = "Hold until the incomplete executions have a terminal outcome."
+	case conflictingIdentity:
+		r.Reason = "Hold because an execution was reported with conflicting identity."
 	case r.MissingUsage > 0:
 		r.Reason = "Hold because a comparable execution has no eligible memory observation."
 	case r.Successful < MinRuns:
