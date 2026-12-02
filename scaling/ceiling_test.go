@@ -95,13 +95,16 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 }
 
 func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
-	for _, mode := range []string{"numeric", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
+	for _, mode := range []string{"numeric", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
 		t.Run(mode, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
 			c.Max = 4
 			c.MaxSafeReplicas = 7
 			c.CeilingMetric = &CeilingMetric{Kind: externalAverage, Name: "s0-metric-api-depth", Target: 10000}
+			if mode == "cpu numeric" || mode == "cpu larger" {
+				c.CeilingMetric = &CeilingMetric{Kind: cpuUtilization, Name: "cpu", Target: 50, RequestMilliCPU: 100}
+			}
 			if mode == "no budget" {
 				c.MaxSafeReplicas = 0
 			}
@@ -117,6 +120,9 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 				s := controllerSample(at, true, at, 4, 4)
 				s.CeilingTargetVersion = 123
 				s.CeilingLimitedSince = 90000
+				if mode == "shifted transition" && i >= 5 {
+					s.CeilingLimitedSince = 95000
+				}
 				if mode == "target changed" && i >= 5 {
 					s.CeilingTargetVersion = 124
 				}
@@ -127,6 +133,17 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 				s.LimitCurrent = true
 				s.Current = pointer(4)
 				v := int64(14500 + 200*(i%2))
+				switch mode {
+				case "rising":
+					v = 14500 + 10*int64(i)
+				case "falling":
+					v = 14600 - 10*int64(i)
+				case "cpu numeric", "cpu larger":
+					v = 56 + int64(i%2)
+					if mode == "cpu larger" && i == 6 {
+						v = 80
+					}
+				}
 				if mode == "frozen status" || mode == "stale latest" && i >= 5 {
 					v = 14500
 				}
@@ -159,13 +176,36 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 			if len(got) != 1 || got[0].Setting != ReplicaCeiling || got[0].Field != "spec.maxReplicaCount" {
 				t.Fatal(got)
 			}
-			if mode == "numeric" {
-				if got[0].Proposed == nil || *got[0].Proposed != 6 {
+			if mode == "numeric" || mode == "cpu numeric" {
+				want := 6
+				if mode == "cpu numeric" {
+					want = 5
+				}
+				if got[0].Proposed == nil || *got[0].Proposed != want {
 					t.Fatal(got[0].Next)
 				}
 			} else if got[0].Proposed != nil || got[0].Next == "" {
 				t.Fatal(mode, got[0].Next)
 			}
 		})
+	}
+}
+
+func TestCeilingPressureTransitionsAndVersion(t *testing.T) {
+	for version, want := range map[string]int64{"0": 0, "+5": 0, "007": 0, "4503599627370496": maxExactMetric, "4503599627370497": 0, "122": 122} {
+		if got := targetVersion(version); got != want {
+			t.Errorf("%s: got %d", version, got)
+		}
+	}
+	a, b, c := time.Unix(1, 0), time.Unix(2, 0), time.Unix(3, 0)
+	conditions := []condition{{Type: "ScalingActive", Status: "True", LastTransitionTime: &a}, {Type: "ScalingLimited", Status: "True", LastTransitionTime: &b}, {Type: "AbleToScale", Status: "True", LastTransitionTime: &c}}
+	if limitSince(conditions) != 3000 || limitSince(conditions[:2]) != 0 {
+		t.Fatal("expected all three controller transitions")
+	}
+	var id identifier
+	id.Name = "s0-kafka-Orders_v2"
+	id.Selector.MatchLabels = map[string]string{"scaledobject.keda.sh/name": "worker"}
+	if !id.matchesOwner("worker") {
+		t.Fatal("exact external metric with mixed case and underscores")
 	}
 }

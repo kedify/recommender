@@ -54,7 +54,7 @@ func Readings(snapshot Snapshot) []Reading {
 		add("ceiling_target_version", float64(s.CeilingTargetVersion))
 	}
 	if s.CeilingLimitedSince > 0 {
-		add("ceiling_limited_since_ms", float64(s.CeilingLimitedSince))
+		add("ceiling_conditions_since_ms", float64(s.CeilingLimitedSince))
 	}
 	if s.CeilingReading != nil {
 		add("ceiling_reading", float64(*s.CeilingReading))
@@ -129,16 +129,17 @@ func Histories(rows []Reading) ([]Input, error) {
 			if len(r.Config) > 4096 || configID([]byte(r.Config)) != r.Key || json.Unmarshal([]byte(r.Config), &e.s.Config) != nil || e.s.Config.Namespace != r.Namespace || e.s.Config.Owner != r.Owner {
 				return nil, fmt.Errorf("invalid scaler identity")
 			}
-		case "ceiling_reading", "ceiling_target_version", "ceiling_limited_since_ms":
+		case "ceiling_reading", "ceiling_target_version", "ceiling_conditions_since_ms":
 			if r.Value <= 0 || r.Value > maxExactMetric || math.Trunc(r.Value) != r.Value {
-				return nil, fmt.Errorf("invalid ceiling metric reading")
+				// Missing proof holds this owner while other observations remain usable.
+				continue
 			}
 			switch r.Field {
 			case "ceiling_reading":
 				s.CeilingReading = pointer(int64(r.Value))
 			case "ceiling_target_version":
 				s.CeilingTargetVersion = int64(r.Value)
-			case "ceiling_limited_since_ms":
+			case "ceiling_conditions_since_ms":
 				s.CeilingLimitedSince = int64(r.Value)
 			}
 		case "controller_state":
