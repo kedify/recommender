@@ -38,8 +38,12 @@ func TestDriverMatchesControllerSelectionAndEveryCompetitor(t *testing.T) {
 		}, 1, false},
 		{"changed controller text", func(_ *object, h *controller) { h.Status.Conditions[0].Message += " changed" }, driverUnrecognized, false},
 		{"stale condition after scale failure", func(_ *object, h *controller) { h.Status.Conditions[1].Status = "False" }, driverUnrecognized, false},
-		{"zero", func(_ *object, h *controller) { h.Status.CurrentReplicas = pointer(0) }, driverUnrecognized, false},
-		{"outside bounds", func(_ *object, h *controller) { h.Status.CurrentReplicas = pointer(6) }, driverUnrecognized, false},
+		{"zero", func(_ *object, h *controller) {
+			h.Status.CurrentReplicas = pointer(0)
+			h.Status.CurrentMetrics = nil
+			h.Status.Conditions[0] = condition{Type: "ScalingActive", Status: "False", Reason: "ScalingDisabled"}
+		}, driverSkipped, false},
+		{"outside bounds", func(_ *object, h *controller) { h.Status.CurrentReplicas = pointer(6); h.Status.CurrentMetrics = nil }, driverSkipped, false},
 		{"missing competitor", func(_ *object, h *controller) { h.Status.CurrentMetrics = h.Status.CurrentMetrics[1:] }, driverIncomplete, false},
 		{"invalid competitor", func(_ *object, h *controller) { h.Status.CurrentMetrics[0].External.Current.AverageValue = "bad" }, driverIncomplete, false},
 		{"duplicate metric", func(_ *object, h *controller) { h.Status.CurrentMetrics[0] = h.Status.CurrentMetrics[1] }, driverIncomplete, false},
@@ -118,11 +122,19 @@ func TestDriverHistoryAndWire(t *testing.T) {
 	if r.Latest.DriverSelection != 2 || !strings.Contains(r.Next, "cpu 68% / 50%") || r.Field != "" {
 		t.Fatal(r)
 	}
+	foundStale := false
 	stale := Findings(good, at.Add(10*time.Minute))
 	for _, r := range stale {
-		if r.Setting == ScalingDriver && (r.Latest.DriverSelection != 0 || !strings.Contains(r.Next, "stale")) {
+		if r.Setting != ScalingDriver {
+			continue
+		}
+		foundStale = true
+		if r.Latest.DriverSelection != 0 || !strings.Contains(r.Next, "stale") {
 			t.Fatal(r)
 		}
+	}
+	if !foundStale {
+		t.Fatal("missing stale driver investigation")
 	}
 }
 
@@ -166,5 +178,69 @@ func TestDriverHistoryBoundsAndSplitsCollectionsAcrossGaps(t *testing.T) {
 	history := driverFinding(in, "").DriverHistory
 	if len(history) != 8 || history[0].From != 4000 || history[6].To != 10000 || history[7].From != last.At || history[6].Selection != history[7].Selection {
 		t.Fatal(history)
+	}
+}
+
+func TestSkippedAndUnhealthyDriverObservationsOnWire(t *testing.T) {
+	so, h := driverPair(t)
+	cfg, _, reads := observeDrivers(so, h)
+	in := genericInput()
+	in.Config.Driver = cfg
+	s := controllerSample(100, true, 100, 2, 2)
+	s.DriverSelection, s.DriverReadings, s.ControllerIssue = 2, reads, triggerErrorIssue
+	var rows []Reading
+	for _, r := range Readings(Snapshot{Config: in.Config, Sample: s}) {
+		if strings.HasPrefix(r.Field, "driver_") {
+			t.Fatal("unhealthy reading was transmitted", r)
+		}
+		if r.Field != "controller_state" {
+			rows = append(rows, r)
+		}
+	}
+	hist, err := Histories(rows)
+	if err != nil || len(hist) != 1 || hist[0].Samples[0].DriverSelection != 0 || hist[0].Samples[0].ControllerIssue == "" {
+		t.Fatal(hist, err)
+	}
+	s.ControllerIssue, s.DriverSelection, s.DriverReadings = "", driverSkipped, nil
+	hist, err = Histories(Readings(Snapshot{Config: in.Config, Sample: s}))
+	if err != nil || len(hist) != 1 {
+		t.Fatal(hist, err)
+	}
+	r := driverFinding(hist[0], "")
+	if !strings.Contains(r.Next, "skips metric calculations") || r.Latest.DriverSelection != 0 {
+		t.Fatal(r)
+	}
+}
+
+func TestDriverDistinguishesTwoRedisTriggers(t *testing.T) {
+	so, h := driverPair(t)
+	so.Spec.Triggers[1] = trigger{Type: "redis", Metadata: map[string]string{"listName": "another", "listLength": "10"}}
+	so.Status.TriggersTypes = "redis"
+	so.Status.ResourceMetricNames = nil
+	so.Status.ExternalMetricNames = append(so.Status.ExternalMetricNames, "s1-redis-another")
+	var spec, current metric
+	copyMetric := func(src metric, dst *metric) {
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(raw, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyMetric(h.Spec.Metrics[1], &spec)
+	copyMetric(h.Status.CurrentMetrics[0], &current)
+	spec.External.Metric.Name = "s1-redis-another"
+	current.External.Metric.Name = spec.External.Metric.Name
+	current.External.Current.AverageValue = "1500000"
+	h.Spec.Metrics[0], h.Status.CurrentMetrics[1] = spec, current
+	h.Status.Conditions[0].Message = "the HPA was able to successfully calculate a replica count from external metric s1-redis-another(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: worker,},MatchExpressions:[]LabelSelectorRequirement{},})"
+	cfg, selected, reads := observeDrivers(so, h)
+	in := genericInput()
+	in.Config.Driver = cfg
+	in.Samples = []Sample{{At: 100, DriverSelection: selected, DriverReadings: reads}}
+	r := driverFinding(in, "")
+	if selected != 2 || !strings.Contains(r.Next, "redis (trigger 2) 1500000 / 10") {
+		t.Fatal(r)
 	}
 }

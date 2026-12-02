@@ -19,7 +19,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 		{"standalone", "Missing or competing autoscaler owner"}, {"second writer", "Missing or competing autoscaler owner"}, {"another owner", "Multiple ScaledObjects target this workload"},
 		{"KPA", "Verify the KPA version and effective defaults"}, {"class switch", "Requested and generated controller classes differ"}, {"canary", "Overlapping rollout or terminating Pods"},
 		{"target deleted", "Workload target is missing or unreadable"}, {"partial inventory", "Controller inventory is incomplete"},
-		{"stale owner", "ScaledObject changed during observation"}, {"multi-trigger error", "KEDA reports a trigger error"},
+		{"stale owner", "ScaledObject changed during observation"}, {"multi-trigger error", triggerErrorIssue}, {"partial trigger error", triggerErrorIssue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var so object
@@ -49,13 +49,16 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.Status.Conditions = []condition{{Type: "AbleToScale", Status: "True"}, {Type: "ScalingActive", Status: "False", Reason: "ScalingDisabled"}}
-			if tc.name == "multi-trigger error" {
+			if tc.want == triggerErrorIssue {
 				pair, generated := driverPair(t)
 				so.Spec.Triggers = pair.Spec.Triggers
 				so.Status.ExternalMetricNames = pair.Status.ExternalMetricNames
 				so.Status.ResourceMetricNames = pair.Status.ResourceMetricNames
 				so.Status.TriggersTypes = pair.Status.TriggersTypes
 				so.Status.Conditions[0] = condition{Type: "Ready", Status: "False", Reason: "TriggerError"}
+				if tc.name == "partial trigger error" {
+					so.Status.Conditions[0] = condition{Type: "Ready", Status: "Unknown", Reason: "PartialTriggerError"}
+				}
 				h.Spec.Metrics, h.Status = generated.Spec.Metrics, generated.Status
 			}
 			if tc.name == "standalone" {
@@ -133,7 +136,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 			if err != nil || len(snaps) != 1 || snaps[0].Sample.Issue != tc.want {
 				t.Fatalf("got %+v, %v", snaps, err)
 			}
-			if tc.name == "multi-trigger error" {
+			if tc.want == triggerErrorIssue {
 				s := snaps[0]
 				if s.Config.Driver == nil || len(s.Config.Driver.Signals) != 2 || s.Sample.DriverSelection != 0 || s.Sample.DriverReadings != nil {
 					t.Fatalf("unhealthy owner leaked a valid-looking last calculation: %+v", s)

@@ -12,6 +12,8 @@ const (
 	maxDriverTriggers  = 4
 	driverIncomplete   = -1
 	driverUnrecognized = -2
+	driverSkipped      = -3
+	triggerErrorIssue  = "KEDA reports a trigger error"
 )
 
 var driverReadingFields = [...]string{"driver_reading_0", "driver_reading_1"}
@@ -98,6 +100,11 @@ func observeDrivers(so object, h controller) (*DriverConfig, int, []*int64) {
 	if externals != len(so.Status.ExternalMetricNames) {
 		return invalid("The ScaledObject metric names differ from the HPA.")
 	}
+	// The HPA skips metric calculations at zero or when correcting replicas
+	// outside its bounds. No current metrics are expected on those passes.
+	if n := h.Status.CurrentReplicas; n != nil && (*n == 0 || (h.Spec.MinReplicas != nil && *n < *h.Spec.MinReplicas) || (h.Spec.MaxReplicas != nil && *n > *h.Spec.MaxReplicas)) {
+		return cfg, driverSkipped, nil
+	}
 	if len(h.Status.CurrentMetrics) != len(ts) {
 		return cfg, driverIncomplete, nil
 	}
@@ -128,7 +135,7 @@ func observeDrivers(so object, h controller) (*DriverConfig, int, []*int64) {
 			msg = c.Message
 		}
 	}
-	if h.Status.CurrentReplicas == nil || *h.Status.CurrentReplicas < 1 || h.Status.DesiredReplicas == nil || *h.Status.DesiredReplicas < 1 || (h.Spec.MinReplicas != nil && *h.Status.CurrentReplicas < *h.Spec.MinReplicas) || (h.Spec.MaxReplicas != nil && *h.Status.CurrentReplicas > *h.Spec.MaxReplicas) {
+	if h.Status.CurrentReplicas == nil || *h.Status.CurrentReplicas < 1 || h.Status.DesiredReplicas == nil || *h.Status.DesiredReplicas < 1 {
 		return cfg, driverUnrecognized, nil
 	}
 	if status(h.Status.Conditions, "AbleToScale") != "True" {
@@ -264,7 +271,7 @@ func driverFinding(in Input, issue string) Result {
 	if issue != "" {
 		r.Latest.DriverSelection, r.Latest.DriverReadings = 0, nil
 		r.Next = issue
-		if issue == "KEDA reports a trigger error" {
+		if issue == triggerErrorIssue {
 			r.Next += ". Restore the missing metric before comparing the triggers."
 		}
 		if last.ControllerIssue == "" {
@@ -296,6 +303,9 @@ func driverFinding(in Input, issue string) Result {
 	idx := driverIndex(cfg, last)
 	if idx == 0 {
 		r.Next = "A complete set of matching HPA readings and a recognized controller selection are required."
+		if last.DriverSelection == driverSkipped {
+			r.Next = "The HPA skips metric calculations at zero replicas or while correcting a replica count outside its bounds."
+		}
 		if last.DriverSelection == driverIncomplete {
 			r.Next = "A competing trigger has a missing or invalid HPA reading."
 		}
@@ -303,15 +313,24 @@ func driverFinding(in Input, issue string) Result {
 	}
 	r.Reason = fmt.Sprintf("The HPA selected %s (trigger %d) for its last reported replica calculation.", cfg.Signals[idx-1].Type, idx)
 	r.Next = "Other triggers can tie. Limits and stabilization can change the final replica count."
+	if last.ControllerDesired != nil && *last.ControllerDesired == in.Config.Max {
+		r.Next += " The HPA desired count is at the configured maximum."
+	} else if last.ControllerDesired != nil && *last.ControllerDesired == in.Config.Min {
+		r.Next += " The HPA desired count is at the configured minimum."
+	}
 	if len(cfg.Signals) == 2 {
 		var values []string
 		for i, m := range cfg.Signals {
 			val := *last.DriverReadings[i]
 			reading := fmt.Sprintf("%d%% / %d%%", val, m.Target)
 			if m.Kind == externalAverage {
-				reading = fmt.Sprintf("%g / %g units per replica", float64(val)/1000, float64(m.Target)/1000)
+				reading = strconv.FormatFloat(float64(val)/1000, 'f', -1, 64) + " / " + strconv.FormatFloat(float64(m.Target)/1000, 'f', -1, 64) + " units per replica"
 			}
-			values = append(values, fmt.Sprintf("%s %s", m.Type, reading))
+			label := m.Type
+			if cfg.Signals[0].Type == cfg.Signals[1].Type {
+				label = fmt.Sprintf("%s (trigger %d)", m.Type, i+1)
+			}
+			values = append(values, fmt.Sprintf("%s %s", label, reading))
 		}
 		r.Next = "Readings against targets are " + strings.Join(values, ", ") + ". " + r.Next
 	}

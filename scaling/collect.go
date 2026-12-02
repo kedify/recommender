@@ -424,8 +424,8 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	if c.Driver != nil {
 		c.Driver, s.Sample.DriverSelection, s.Sample.DriverReadings = observeDrivers(so, selected)
 	}
-	if status(so.Status.Conditions, "Ready") == "False" && conditionReason(so.Status.Conditions, "Ready") == "TriggerError" {
-		return "KEDA reports a trigger error"
+	if reason := conditionReason(so.Status.Conditions, "Ready"); reason == "TriggerError" || reason == "PartialTriggerError" {
+		return triggerErrorIssue
 	}
 	if status(so.Status.Conditions, "Ready") != "True" || status(so.Status.Conditions, "Fallback") != "False" || status(so.Status.Conditions, "Paused") != "False" || status(selected.Status.Conditions, "AbleToScale") != "True" {
 		return "Controller is unhealthy, paused or in fallback"
