@@ -10,7 +10,7 @@ import (
 )
 
 func observedQueue() Input {
-	c := Config{Mapped: true, Namespace: "insights-step2", Owner: "queue", OwnerUID: "owner", OperatorUID: "operator", ReplicaSetUID: "rs", Generation: 1, Target: "workers", TargetUID: "deployment", Release: "1", Controller: "keda-hpa-queue", ControllerUID: "hpa", ControllerKind: "HorizontalPodAutoscaler", Version: "v2.21.0-3", Metric: "s0-redis-items", TargetItems: 2, ActivationItems: 1, Min: 0, Max: 2, PollSeconds: 5, CooldownSeconds: 30, WaitSeconds: 30, Exclusive: true}
+	c := Config{Mapped: true, Namespace: "insights-step2", Owner: "queue", OwnerUID: "owner", OperatorUID: "operator", ReplicaSetUID: "rs", Generation: 1, Target: "workers", TargetUID: "deployment", Release: "1", Controller: "keda-hpa-queue", ControllerGeneration: 1, ControllerAPIVersion: "autoscaling/v2", ControllerUID: "hpa", ControllerKind: "HorizontalPodAutoscaler", Version: "v2.21.0-3", Metric: "s0-redis-items", TargetItems: 2, ActivationItems: 1, Min: 0, Max: 2, PollSeconds: 5, CooldownSeconds: 30, WaitSeconds: 30, Exclusive: true}
 	in := Input{Config: c}
 	var at int64 = 1700000000000
 	var lastActive int64
@@ -36,7 +36,7 @@ func decision(in Input) Result { return Evaluate(in, time.UnixMilli(in.Samples[l
 func TestMeasuredQueue(t *testing.T) {
 	in := observedQueue()
 	r := decision(in)
-	if r.Proposed == nil || *r.Proposed != 0 || r.Episodes != 2 || r.WaitLowerBoundSeconds != 46 || r.WakeUpperBoundSeconds != 10 || r.Field != ActivationField {
+	if r.Proposed == nil || *r.Proposed != 0 || r.Episodes != 2 || r.WaitLowerBoundSeconds != 46 || r.WakeUpperBoundSeconds != 12 || r.Field != ActivationField {
 		t.Fatalf("unexpected decision: %+v", r)
 	}
 	tests := map[string]func(*Input){
@@ -103,6 +103,18 @@ func TestMeasuredQueue(t *testing.T) {
 		t.Fatal(r.Reason)
 	}
 }
+func TestGeneratedHPAWithoutGeneration(t *testing.T) {
+	in := observedQueue()
+	in.Config.ControllerGeneration = 0
+	if r := decision(in); r.Proposed == nil {
+		t.Fatal(r.Reason)
+	}
+	in.Config.Generation = 0
+	if r := decision(in); r.Proposed != nil {
+		t.Fatal("missing ScaledObject generation accepted")
+	}
+}
+
 func TestNativeHistory(t *testing.T) {
 	in := observedQueue()
 	var rows []Reading
