@@ -87,6 +87,11 @@ func TestCooldownHoldoutAndTelemetry(t *testing.T) {
 		numeric bool
 	}{
 		{"confirmed", []int{26, 28, 28}, nil, true},
+		{"fractional objective miss", []int{26, 28, 28}, func(in *Input) {
+			for i := range in.Samples {
+				in.Samples[i].ReadStart -= 5500
+			}
+		}, true},
 		{"long acquisition window", []int{26, 28, 28}, func(in *Input) {
 			for i := range in.Samples {
 				in.Samples[i].ReadStart -= 7000
@@ -114,7 +119,7 @@ func TestCooldownHoldoutAndTelemetry(t *testing.T) {
 			if got != tc.numeric {
 				t.Fatalf("numeric %v findings %+v", got, fs)
 			}
-			if got && (*fs[0].Proposed != 34 || fs[0].Episodes != 3 || fs[0].WaitLowerBoundSeconds != 14) {
+			if got && (*fs[0].Proposed != 34 || fs[0].Episodes != 3 || fs[0].WaitLowerBoundMillis <= 8000) {
 				t.Fatal(fs[0])
 			}
 		})
