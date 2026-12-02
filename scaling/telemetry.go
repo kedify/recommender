@@ -50,6 +50,9 @@ func Readings(snapshot Snapshot) []Reading {
 		out = append(out, controller)
 	}
 	add := func(field string, v float64) { r := base; r.Field = field; r.Value = v; out = append(out, r) }
+	if s.ReadStart > 0 {
+		add("read_start_ms", float64(s.ReadStart))
+	}
 	if s.LastActive > 0 {
 		add("last_active_ms", float64(s.LastActive))
 	}
@@ -127,6 +130,8 @@ func Histories(rows []Reading) ([]Input, error) {
 			}
 		case "state":
 			s.Issue = r.Issue
+		case "read_start_ms":
+			s.ReadStart = int64(r.Value)
 		case "last_active_ms":
 			s.LastActive = int64(r.Value)
 		case "controller_desired":

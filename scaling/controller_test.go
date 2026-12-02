@@ -9,7 +9,7 @@ func genericInput() Input {
 	return Input{Config: Config{ControllerEvidence: true, Namespace: "insights-step2", Owner: "worker", OwnerUID: "owner", Generation: 1, OperatorUID: "op", ControllerKind: "HorizontalPodAutoscaler", ControllerUID: "hpa", Version: "v2.21.0-3", TargetUID: "deployment", Release: "2", Min: 2, Max: 6, PollSeconds: 2, CooldownSeconds: 10, TriggerCount: 1, ReadyWithin: 8, ExtraIdle: 40}}
 }
 func controllerSample(at int64, active bool, last int64, desired, ready int) Sample {
-	return Sample{At: at * 1000, Active: pointer(active), LastActive: last * 1000, Desired: pointer(desired), Pods: pointer(desired), Ready: pointer(ready), ControllerDesired: pointer(desired)}
+	return Sample{At: at * 1000, ReadStart: at * 1000, Active: pointer(active), LastActive: last * 1000, Desired: pointer(desired), Pods: pointer(desired), Ready: pointer(ready), ControllerDesired: pointer(desired)}
 }
 func TestReplicaBoundNeedsExplicitLimit(t *testing.T) {
 	for _, tc := range []struct {
@@ -86,7 +86,12 @@ func TestCooldownHoldoutAndTelemetry(t *testing.T) {
 		edit    func(*Input)
 		numeric bool
 	}{
-		{"confirmed", []int{26, 28, 28}, nil, true}, {"no holdout", []int{26, 28}, nil, false}, {"late held out return", []int{26, 28, 42}, nil, false},
+		{"confirmed", []int{26, 28, 28}, nil, true},
+		{"long acquisition window", []int{26, 28, 28}, func(in *Input) {
+			for i := range in.Samples {
+				in.Samples[i].ReadStart -= 7000
+			}
+		}, false}, {"no holdout", []int{26, 28}, nil, false}, {"late held out return", []int{26, 28, 42}, nil, false},
 		{"irregular training", []int{16, 30, 26}, nil, false}, {"no budget", []int{26, 28, 28}, func(in *Input) { in.Config.ExtraIdle = 0 }, false},
 		{"budget exceeded", []int{26, 28, 28}, func(in *Input) { in.Config.ExtraIdle = 5 }, false}, {"objective met", []int{26, 28, 28}, func(in *Input) { in.Config.ReadyWithin = 22 }, false},
 		{"changed trigger", []int{26, 28, 28}, func(in *Input) { in.Config.TriggerCount = 2 }, false}, {"interrupted rollout", []int{26, 28, 28}, func(in *Input) { in.Samples[10].ControllerIssue = "Rollout or workload revision is unresolved" }, false},

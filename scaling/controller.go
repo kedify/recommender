@@ -122,24 +122,29 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 	var episodes, candidate, shortest, longest int
 	valid := true
 	for _, s := range samples {
-		if !s.controllerMeasured() || previous != 0 && s.At-previous > min(MaxGap.Milliseconds(), int64(max(10, c.PollSeconds*2))*1000) {
+		timed := s.controllerMeasured() && s.ReadStart > 0 && s.ReadStart <= s.At && s.At-s.ReadStart <= MaxGap.Milliseconds()
+		if !timed || previous != 0 && s.At-previous > min(MaxGap.Milliseconds(), int64(max(10, c.PollSeconds*2))*1000) {
 			warm, inactive, zero, waking = false, false, false, false
 		}
 		previous = s.At
-		if !s.controllerMeasured() {
+		if !timed {
 			continue
 		}
 		active := *s.Active
 		sawZero = sawZero || !active && *s.Pods == 0 && *s.Desired == 0
 		sawActive = sawActive || active
 		// Both kube timestamps are wall clocks. Bound source precision and skew.
-		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() {
+		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() || active && s.At-s.LastActive > int64(c.PollSeconds)*1000+clockSkew.Milliseconds()*2 {
 			warm, inactive, zero, waking = false, false, false, false
 			continue
 		}
+		if warm && inactive && active && !zero && *s.Ready == 0 {
+			// Increasing cooldown cannot repair an already-warm readiness failure.
+			valid = false
+		}
 		if waking {
 			if active && *s.Ready == 0 {
-				lastUnready = s.At
+				lastUnready = s.ReadStart
 				continue
 			}
 			if active && *s.Ready > 0 {
@@ -183,7 +188,7 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		}
 		if zero && active {
 			if *s.Ready == 0 && s.LastActive > anchor {
-				start, lastUnready = s.At, s.At
+				start, lastUnready = s.At, s.ReadStart
 				waking = true
 			}
 			zero, warm = false, false
@@ -191,7 +196,7 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 			warm, zero = false, false
 		}
 	}
-	if episodes == 0 && !(sawZero && sawActive && c.ReadyWithin > 0) {
+	if episodes == 0 && (!sawZero || !sawActive || c.ReadyWithin <= 0) {
 		return Result{}, false
 	}
 	r.Setting, r.Title, r.Field, r.Original = Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", &c.CooldownSeconds
