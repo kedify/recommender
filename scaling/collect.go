@@ -40,7 +40,8 @@ type ownerRef struct {
 	Controller                  bool
 }
 type meta struct {
-	ManagedFields []struct {
+	ResourceVersion string
+	ManagedFields   []struct {
 		Manager, Subresource, Operation string
 		FieldsV1                        map[string]map[string]json.RawMessage
 	}
@@ -68,7 +69,10 @@ func (m meta) excluded() bool {
 }
 
 type ref struct{ APIVersion, Kind, Name string }
-type condition struct{ Type, Status, Reason string }
+type condition struct {
+	Type, Status, Reason string
+	LastTransitionTime   *time.Time
+}
 type trigger struct {
 	Type, MetricType string
 	UseCachedMetrics bool
@@ -104,9 +108,21 @@ type identifier struct {
 		MatchExpressions []json.RawMessage
 	}
 }
+type resourceMetric struct {
+	Name, Container string
+	Target          struct {
+		Type               string
+		AverageUtilization *int
+	}
+	Current struct {
+		AverageValue       string
+		AverageUtilization *int
+	}
+}
 type metric struct {
-	Type     string
-	External *struct {
+	Resource, ContainerResource *resourceMetric
+	Type                        string
+	External                    *struct {
 		Metric  identifier
 		Target  struct{ Type, AverageValue string }
 		Current struct{ AverageValue string }
@@ -131,6 +147,16 @@ type deployment struct {
 	Metadata meta
 	Spec     struct {
 		Replicas *int
+		Template struct {
+			Spec struct {
+				Containers []struct {
+					Name      string
+					Resources struct{ Requests map[string]string }
+				}
+				InitContainers []json.RawMessage
+				Resources      json.RawMessage
+			}
+		}
 		Selector struct {
 			MatchLabels      map[string]string
 			MatchExpressions []json.RawMessage
@@ -414,6 +440,17 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 		case "TooManyReplicas", "TooFewReplicas":
 			s.Sample.Limit = reason
 			s.Sample.LimitCurrent = conditionReason(selected.Status.Conditions, "AbleToScale") == "ReadyForNewScale"
+		}
+	}
+	if safe, err := strconv.ParseInt(so.Metadata.Annotations["insights.kedify.io/max-safe-replicas"], 10, 32); err == nil && safe > 0 {
+		c.MaxSafeReplicas = int(safe)
+		c.CeilingMetric = ceilingMetric(so, selected, d)
+		if s.Sample.LimitCurrent && s.Sample.Limit == "TooManyReplicas" && c.CeilingMetric != nil {
+			s.Sample.CeilingReading = c.CeilingMetric.current(selected, c.Owner)
+			if s.Sample.CeilingReading != nil {
+				s.Sample.CeilingTargetVersion = targetVersion(d.Metadata.ResourceVersion)
+				s.Sample.CeilingLimitedSince = limitSince(selected.Status.Conditions)
+			}
 		}
 	}
 	if c.RedisExtension {

@@ -46,10 +46,8 @@ func controllerFindings(in Input, at time.Time) []Result {
 		if i > 0 && s.At <= samples[i-1].At {
 			return hold("Observation timestamps conflict", "Collect a new observation window.")
 		}
-		if i%((len(samples)+29)/30) == 0 || i == len(samples)-1 {
-			r.Points = append(r.Points, s)
-		}
 	}
+	r.Points = controllerPoints(samples)
 	if r.To <= 0 || r.To > at.UnixMilli() || at.UnixMilli()-r.To > Freshness.Milliseconds() {
 		return hold("Controller observations are stale", "Check the Agent collection interval and latest observation.")
 	}
@@ -90,6 +88,7 @@ func controllerFindings(in Input, at time.Time) []Result {
 		switch {
 		case last.Limit == "TooManyReplicas" && *last.Ready == c.Max:
 			add(ReplicaCeiling, "Replica ceiling", "spec.maxReplicaCount", "The HPA repeatedly requested more replicas than the maximum allows.", "Check demand, latency, downstream capacity and quota before raising the cap.", &c.Max)
+			applyCeiling(&out[len(out)-1], samples[len(samples)-count:])
 		case last.Limit == "TooFewReplicas" && c.Min > 0 && *last.Ready == c.Min && latestActive-earliestActive >= time.Minute.Milliseconds():
 			add(ReplicaFloor, "Replica minimum", "spec.minReplicaCount", "The HPA repeatedly requested fewer replicas than the configured minimum, including during active demand.", "Check availability, disruption tolerance and cold-start requirements before lowering the minimum.", &c.Min)
 		}
@@ -115,6 +114,16 @@ func controllerFindings(in Input, at time.Time) []Result {
 		}
 	}
 	return out
+}
+
+func controllerPoints(samples []Sample) []Sample {
+	var points []Sample
+	for i, s := range samples {
+		if i%((len(samples)+29)/30) == 0 || i == len(samples)-1 {
+			points = append(points, s)
+		}
+	}
+	return points
 }
 
 func (s Sample) controllerMeasured() bool {
