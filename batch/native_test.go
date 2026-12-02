@@ -84,4 +84,11 @@ func TestNativeIncompleteAndAsOfCutoff(t *testing.T) {
 	if got := n.Reviews(1, 9300)[0]; got.MissingUsage != 1 || len(got.Runs[0].Pods) != 0 || got.ProposedRequest != 0 {
 		t.Fatalf("future Pod: %+v", got)
 	}
+	delete(labels, "podUID")
+	add(10000, "created_ms", 2000)
+	add(10000, "outcome", 1)
+	add(10000, "end_ms", 9600)
+	if got := n.Reviews(1, 9300)[0]; got.Incomplete != 1 || got.Successful != 0 || len(got.Runs) != 1 {
+		t.Fatalf("later delivery hid incomplete execution: %+v", got)
+	}
 }

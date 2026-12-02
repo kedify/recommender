@@ -116,6 +116,16 @@ func (r record) run(k recordKey, start, at int64) (Run, bool) {
 		run.Pods = append(run.Pods, Pod{CompletedWork: work, UID: uid, Created: p["pod_created_ms"], Scheduled: p["scheduled_ms"], Started: p["started_ms"], Finished: p["finished_ms"], Restarts: int(p["restarts"]), OOM: p["oom"] == 1, Succeeded: p["pod_succeeded"] == 1, Running: p["pod_running"] == 1, Bound: p["pod_scheduled"] == 1, MatchesTemplate: p["pod_matches_template"] == 1 && p.has("oom", "restarts"), Request: p["pod_request_bytes"], ObservedMemory: r.peaks[uid]})
 	}
 	slices.SortFunc(run.Pods, func(a, b Pod) int { return cmp.Compare(a.UID, b.UID) })
+	// Streaming adapters normally bound the input at evaluation time. If a
+	// later delivery replaced the last in-window snapshot, retain the execution
+	// as incomplete whenever its creation time places it inside the window.
+	if f == nil && r.job.at > at {
+		created, end := r.job.values["created_ms"], r.job.values["end_ms"]
+		if created > 0 && created <= at && (end == 0 || end >= start) {
+			run.Created = created
+			return run, true
+		}
+	}
 	return run, len(f) > 0 || len(run.Pods) > 0
 }
 
