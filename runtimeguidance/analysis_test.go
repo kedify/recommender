@@ -229,6 +229,7 @@ func TestJVM(t *testing.T) {
 		change      func(*Scope, []Series) []Series
 	}{
 		{"nonheap only", "observed", func(_ *Scope, s []Series) []Series { return append(s[:4], s[5:]...) }},
+		{"direct only", "observed", func(_ *Scope, s []Series) []Series { return append(s[:3], s[4:]...) }},
 		{"native measurements missing", "held", func(_ *Scope, s []Series) []Series { return append(s[:3], s[5:]...) }},
 		{"page-rounded cgroup limit", "observed", func(tg *Scope, s []Series) []Series {
 			tg.MemoryLimitBytes = 1e9
@@ -263,8 +264,14 @@ func TestJVM(t *testing.T) {
 			if f.State != tc.state {
 				t.Fatalf("%s: %s %v", f.State, f.Summary, f.Missing)
 			}
-			if tc.name == "nonheap only" && (len(f.Missing) != 1 || f.Missing[0] != "direct_used") {
-				t.Fatalf("unmeasured direct memory missing from evidence: %+v", f)
+			if tc.name == "nonheap only" || tc.name == "direct only" {
+				missing := "direct_used"
+				if tc.name == "direct only" {
+					missing = "nonheap_used"
+				}
+				if !slices.Equal(f.Missing, []string{missing}) || !strings.Contains(f.Summary, "partial native memory evidence") || f.Proposed != 0 {
+					t.Fatalf("unmeasured native memory: %+v", f)
+				}
 			}
 			if f.State == "proposal" && f.Proposed != 288<<20 {
 				t.Fatal(f.Proposed)
@@ -571,5 +578,115 @@ func TestJVMBackoffCountsBelongToIndividualPods(t *testing.T) {
 	}
 	if len(counts) != 2 || counts["p"] != 3 || counts["q"] != 9 {
 		t.Fatal(counts)
+	}
+}
+
+func TestScopedInventoryHolds(t *testing.T) {
+	input := append(gpu(), jvm()...)
+	for _, tc := range []struct {
+		name, gpuState, jvmState string
+		gpuConflict, restarting  bool
+	}{
+		{"GPU inventory mismatch", "held", "observed", true, false},
+		{"JVM restart", "proposal", "held", false, true},
+		{"both", "held", "held", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := target()
+			scope.GPUAllocationConflict, scope.JVMRestarting = tc.gpuConflict, tc.restarting
+			f := Analyze(scope, input)
+			if len(f) != 2 || f[0].State != tc.gpuState || f[1].State != tc.jvmState || (f[0].ResourceHours == nil) != tc.gpuConflict {
+				t.Fatalf("scoped holds: %+v", f)
+			}
+		})
+	}
+	scope := target()
+	scope.GPUAllocationConflict = true
+	f := Analyze(scope, nil)
+	if len(f) != 1 || f[0].Resource != "gpu" || f[0].State != "held" || f[0].ResourceHours != nil {
+		t.Fatal(f)
+	}
+}
+
+func TestAcceptedSampleTimes(t *testing.T) {
+	input := []Series{series("heap_used", 50, "")}
+	input[0].Values = append([]analysis.Sample{{Timestamp: at - Window.Milliseconds() - 1, Value: 50}}, input[0].Values...)
+	duplicate := input[0]
+	duplicate.Values = slices.Clone(input[0].Values)
+	for i := range duplicate.Values {
+		duplicate.Values[i].Timestamp--
+	}
+	input = append(input, duplicate)
+	withTimes := AnalyzeWithSampleTimes(target(), input)[0]
+	if len(withTimes.Readings) != 1 || withTimes.State != "held" {
+		t.Fatal(withTimes)
+	}
+	r := withTimes.Readings[0]
+	if len(r.SampleTimes) != r.Samples || len(r.SampleTimes) != 16 {
+		t.Fatal(r.SampleTimes)
+	}
+	for i, ts := range r.SampleTimes {
+		if ts != input[0].Values[i+1].Timestamp {
+			t.Fatalf("timestamp %d: %d", i, ts)
+		}
+	}
+	if Analyze(target(), input)[0].Readings[0].SampleTimes != nil {
+		t.Fatal("unrequested timestamps retained")
+	}
+}
+
+func TestContainerSignalsRejectDeviceLabels(t *testing.T) {
+	for _, signal := range []string{"throughput", "queue", "single_device_capacity", "representative_peak", "heap_used"} {
+		input := gpu()
+		if ResourceForSignal(signal) == "jvm" {
+			input = jvm()
+		}
+		extra := series(signal, 1, "GPU-extra")
+		f := Analyze(target(), append(input, extra))[0]
+		if f.State != "held" || !slices.Contains(f.Missing, "valid, uniquely attributed input streams") {
+			t.Fatalf("%s: %+v", signal, f)
+		}
+	}
+}
+
+func TestWholeGPUHoursAcrossMixedWorkers(t *testing.T) {
+	scope := target()
+	scope.CurrentPods["q"] = scope.CurrentPods["p"]
+	for _, mixedPod := range []string{"p", "q"} {
+		a, b := series("allocation", 1, ""), series("allocation", 1, "")
+		b.PodUID = "q"
+		if mixedPod == "p" {
+			a.Profile = "nvidia.com/mig-1g.5gb"
+		} else {
+			b.Profile = "nvidia.com/mig-1g.5gb"
+		}
+		f := Analyze(scope, []Series{a, b})[0]
+		if f.ResourceHours != nil || f.Proposed != 0 {
+			t.Fatal(f)
+		}
+	}
+}
+
+func TestExclusiveBoundary(t *testing.T) {
+	input := gpu()
+	for i := range input {
+		if input[i].Signal != "exclusive" {
+			continue
+		}
+		before := analysis.Sample{Timestamp: at - Window.Milliseconds() - 1000, Value: 0}
+		input[i].Values = append([]analysis.Sample{before}, input[i].Values[1:]...)
+	}
+	f := Analyze(target(), input)[0]
+	if f.State != "held" || !slices.Contains(f.Missing, "recent 15-minute coverage for exclusive") {
+		t.Fatal(f)
+	}
+}
+
+func TestPartialMismatchRejectsImpossibleGauges(t *testing.T) {
+	for _, s := range []Series{series("heap_used", 600<<20, ""), series("container_working_set", 300<<20, "")} {
+		input := []Series{series("heap_max", 512<<20, ""), series("container_limit", 256<<20, ""), s}
+		if f := Analyze(target(), input)[0]; f.State != "held" || f.Proposed != 0 {
+			t.Fatal(f)
+		}
 	}
 }

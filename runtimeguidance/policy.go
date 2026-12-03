@@ -101,7 +101,8 @@ func evaluateJVM(f *Finding, specLimit float64, gauges map[string][]analysis.Sam
 		return
 	}
 	invalidMemory := (used.Samples > 0 && committed.Samples > 0 && (used.Last > committed.Last || used.Max > committed.Max)) ||
-		(ceiling.Samples > 0 && committed.Max > ceiling.Min) || (limit.Samples > 0 && resident.Max > limit.Max) ||
+		(ceiling.Samples > 0 && (used.Max > ceiling.Min || committed.Max > ceiling.Min)) ||
+		(limit.Samples > 0 && (resident.Max > limit.Max || working.Max > limit.Max)) ||
 		(resident.Samples > 0 && working.Max > resident.Max)
 	if mismatch && !invalidMemory {
 		f.State = "mismatch"
@@ -190,6 +191,11 @@ func evaluateGPU(f *Finding, workers int) {
 	allocation := require(f, "allocation", "")
 	var devices []string
 	for _, r := range f.Readings {
+		// Workers can carry different extended resources. A partition or an
+		// unknown allocation cannot be added to whole-device GPU-hours.
+		if r.Signal == "allocation" && r.Profile != "nvidia.com/gpu" {
+			f.ResourceHours = nil
+		}
 		if (r.Source == "dcgm" || r.Source == "device-inventory") && r.Device != "" && !slices.Contains(devices, r.Device) {
 			devices = append(devices, r.Device)
 		}

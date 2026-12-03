@@ -32,6 +32,10 @@ type Scope struct {
 	Complete         bool
 	MemoryLimitBytes float64
 	At               int64
+	// Device evidence disagrees with native GPU inventory for this container.
+	GPUAllocationConflict bool
+	// The observed JVM container is between running lifetimes.
+	JVMRestarting bool
 }
 
 // Series carries source samples, never interpolated or extended to query time.
@@ -69,6 +73,8 @@ type Reading struct {
 	LastAt      int64                    `json:"lastAt"`
 	Coverage    float64                  `json:"coverage"`
 	Samples     int                      `json:"samples"`
+	// SampleTimes is populated on request for evidence accounting, in milliseconds.
+	SampleTimes []int64 `json:"-"`
 	// GPUInventory records the native allocation check that qualified a count trial.
 	GPUInventory string `json:"gpuInventory,omitempty"`
 }
@@ -118,6 +124,10 @@ func FromLabels(get func(string) string) Series {
 		Profile: get("profile"), GPUInventory: get("gpuInventory"),
 	}
 }
+
+// ResourceForSignal returns "gpu" or "jvm" for a known signal, or "" otherwise.
+func ResourceForSignal(signal string) string { return fields[signal].resource }
+
 func Supports(signal, source string) bool {
 	d, ok := fields[signal]
 	return ok && (source == d.source || (source == amdDeviceMetrics && d.source == "dcgm"))
@@ -126,11 +136,24 @@ func Supports(signal, source string) bool {
 // Analyze returns at most one finding per runtime. Sizing and generic OOM
 // findings run independently. Duplicate series and partial inventories hold.
 func Analyze(scope Scope, input []Series) []Finding {
+	return analyze(scope, input, false)
+}
+
+// AnalyzeWithSampleTimes also includes the exact retained observation timestamps
+// on each reading. Rejected streams and values outside the window contribute none.
+func AnalyzeWithSampleTimes(scope Scope, input []Series) []Finding {
+	return analyze(scope, input, true)
+}
+
+func analyze(scope Scope, input []Series, keepTimes bool) []Finding {
 	t := scope.Target
 	if t.WorkloadUID == "" || t.Release == "" || t.Container == "" || scope.At <= 0 {
 		return nil
 	}
 	groups := map[string][]Reading{}
+	if scope.GPUAllocationConflict {
+		groups["gpu"] = nil
+	}
 	invalid := map[string]bool{}
 	hours := 0.0
 	allocated := false
@@ -180,14 +203,12 @@ func Analyze(scope Scope, input []Series) []Finding {
 			reject(group, s.Signal)
 			continue
 		}
-		if (s.Source == "dcgm" || s.Source == amdDeviceMetrics || s.Signal == "exclusive") && (s.Device == "" || len(s.Device) > 96) {
+		deviceSignal := def.source == "dcgm" || s.Signal == "exclusive"
+		if deviceSignal != (s.Device != "") || len(s.Device) > 96 {
 			reject(group, s.Signal)
 			continue
 		}
-		// Allocation is the Kubernetes container total. Device-scoped readings
-		// cannot establish a second allocation or participate in its integral.
-		deviceAllocation := s.Signal == "allocation" && s.Device != ""
-		if deviceAllocation || !Supports(s.Signal, s.Source) || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
+		if !Supports(s.Signal, s.Source) || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
 			reject(group, s.Signal)
 			continue
 		}
@@ -200,7 +221,7 @@ func Analyze(scope Scope, input []Series) []Finding {
 			continue
 		}
 		seen[key] = true
-		r, integral, ok := summarize(scope.At, start, s, def)
+		r, integral, ok := summarize(scope.At, start, s, def, keepTimes)
 		if !ok {
 			reject(group, s.Signal)
 			continue
@@ -240,7 +261,7 @@ func Analyze(scope Scope, input []Series) []Finding {
 			return strings.Compare(a.PodUID+"/"+a.Signal+"/"+a.Device, b.PodUID+"/"+b.Signal+"/"+b.Device)
 		})
 		f := Finding{Resource: group, State: "held", At: scope.At, Readings: rows}
-		if !scope.Complete {
+		if !scope.Complete || (group == "jvm" && scope.JVMRestarting) {
 			f.Missing = append(f.Missing, "fresh, complete revision inventory")
 		}
 		if group == "jvm" && len(scope.CurrentPods) != 1 {
@@ -261,10 +282,17 @@ func Analyze(scope Scope, input []Series) []Finding {
 			}
 		}
 		if group == "gpu" {
-			if allocated && !allocationAmbiguous {
+			if scope.GPUAllocationConflict {
+				f.Missing = append(f.Missing, "GPU allocation consistent with current Pod inventory")
+			}
+			if allocated && !allocationAmbiguous && !scope.GPUAllocationConflict {
 				f.ResourceHours = &hours
 			}
-			evaluateGPU(&f, len(scope.CurrentPods))
+			if scope.GPUAllocationConflict {
+				f.Summary = "Hold GPU sizing until the allocation matches the current Pod inventory"
+			} else {
+				evaluateGPU(&f, len(scope.CurrentPods))
+			}
 		} else {
 			evaluateJVM(&f, scope.MemoryLimitBytes, jvmMemory)
 		}
@@ -273,7 +301,7 @@ func Analyze(scope Scope, input []Series) []Finding {
 	return out
 }
 
-func summarize(at, start int64, s Series, d definition) (Reading, float64, bool) {
+func summarize(at, start int64, s Series, d definition, keepTimes bool) (Reading, float64, bool) {
 	r := Reading{Signal: s.Signal, Source: s.Source, Origin: d.origin, Unit: d.unit, PodUID: s.PodUID, Device: s.Device, Profile: s.Profile}
 	if s.Signal == "allocation" && s.Source == "kubernetes" && s.GPUInventory == DedicatedGPUInventory {
 		r.GPUInventory = DedicatedGPUInventory
@@ -304,8 +332,8 @@ func summarize(at, start int64, s Series, d definition) (Reading, float64, bool)
 				span := p.Timestamp - max(cutoff, previous.Timestamp)
 				covered += span
 				integral += previous.Value * float64(span)
-				// An allocation change straddling the boundary cannot prove a stable count.
-				if s.Signal == "allocation" && previous.Timestamp < cutoff && previous.Value != p.Value {
+				// Ownership and allocation must be stable across the covered interval.
+				if (s.Signal == "allocation" || s.Signal == "exclusive") && previous.Timestamp < cutoff && span > 0 && previous.Value != p.Value {
 					r.Gap = true
 				}
 			} else if previous.Timestamp >= cutoff {
@@ -328,6 +356,9 @@ func summarize(at, start int64, s Series, d definition) (Reading, float64, bool)
 			r.Buckets[bucket] = &value
 		}
 		r.Samples++
+		if keepTimes {
+			r.SampleTimes = append(r.SampleTimes, p.Timestamp)
+		}
 		if s.Signal == "utilization" {
 			utilization = append(utilization, p.Value)
 			if p.Value == 0 {
