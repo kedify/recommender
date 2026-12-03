@@ -96,7 +96,7 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 		return nil
 	}
 	t, m := so.Spec.Triggers[0], h.Spec.Metrics[0]
-	if t.UseCachedMetrics {
+	if t.UseCachedMetrics || t.Type == "kedify-predictive" {
 		return nil
 	}
 	if m.Type == "External" && t.Type != "" && t.Type != "cpu" && t.Type != "memory" && (t.MetricType == "" || t.MetricType == "AverageValue") {
@@ -105,6 +105,12 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 			return nil
 		}
 		if target := metricMilli(x.Target.AverageValue); target > 0 {
+			switch t.Type {
+			case "kedify-http", "kedify-envoy-http", "kedify-otel", "kedify-kafka", "kafka":
+				if !matchesExternalSettings(so, 0, t, x.Metric.Name, target) {
+					return nil
+				}
+			}
 			return &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target}
 		}
 		return nil
@@ -118,9 +124,17 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 	if err != nil || target <= 0 || target != int64(*x.Target.AverageUtilization) {
 		return nil
 	}
+	request := cpuRequest(d, container)
+	if request == 0 {
+		return nil
+	}
+	return &CeilingMetric{Kind: cpuUtilization, Name: "cpu", Container: container, Target: target, RequestMilliCPU: request}
+}
+
+func cpuRequest(d deployment, container string) int64 {
 	spec := d.Spec.Template.Spec
 	if len(spec.InitContainers) > 0 || len(spec.Resources) > 0 && string(spec.Resources) != "null" {
-		return nil
+		return 0
 	}
 	var request int64
 	for _, c := range spec.Containers {
@@ -129,14 +143,11 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 		}
 		n := metricMilli(c.Resources.Requests["cpu"])
 		if n == 0 || n > math.MaxInt32-request {
-			return nil
+			return 0
 		}
 		request += n
 	}
-	if request == 0 {
-		return nil
-	}
-	return &CeilingMetric{Kind: cpuUtilization, Name: "cpu", Container: container, Target: target, RequestMilliCPU: request}
+	return request
 }
 
 func (m CeilingMetric) current(h controller, owner string) *int64 {
@@ -168,33 +179,25 @@ func (m CeilingMetric) current(h controller, owner string) *int64 {
 }
 
 func (m CeilingMetric) replicas(n int, reading int64) (int, bool) {
-	if n < 1 || int64(n) > math.MaxInt32 || reading <= 0 || reading > maxExactMetric/int64(n) || m.Target <= 0 || m.Target > maxExactMetric {
-		return 0, false
-	}
-	upper := int64(n) * reading
-	candidate := (upper-1)/m.Target + 1
-	if candidate <= int64(n) || candidate > math.MaxInt32 {
+	lower, upper, ok := externalBand(n, reading, m.Target)
+	if !ok || upper <= int64(n) {
 		return 0, false
 	}
 	switch m.Kind {
 	case externalAverage:
-		// HPA publishes ceil(totalMilli / statusReplicas). Both ends of the
-		// compatible total-demand interval must resolve to the same replica count.
-		lower := upper - int64(n) + 1
-		if (lower-1)/m.Target+1 != candidate {
+		if lower != upper {
 			return 0, false
 		}
 	case cpuUtilization:
-		// HPA omits missing Pod samples from its published percentage but can
-		// dampen scale-up internally. The current TooManyReplicas reason proves
-		// at least one more replica. Limit CPU to the independently supported step.
-		if candidate != int64(n)+1 || m.RequestMilliCPU <= 0 {
+		// The controller may dampen CPU scale-up when some Pod samples are
+		// missing. Its current TooManyReplicas reason proves one extra worker.
+		if upper != int64(n)+1 || m.RequestMilliCPU <= 0 {
 			return 0, false
 		}
 	default:
 		return 0, false
 	}
-	return int(candidate), true
+	return int(upper), true
 }
 
 func applyCeiling(r *Result, limited []Sample) {
@@ -204,10 +207,6 @@ func applyCeiling(r *Result, limited []Sample) {
 		return
 	}
 	m := c.CeilingMetric
-	if c.TriggerCount != 1 || m == nil {
-		r.Next = "Check that one uncached external AverageValue or CPU utilization trigger drives the HPA, without fallback or a formula. Verify CPU requests for the selected containers."
-		return
-	}
 	// Cover the most recent five minutes, including the observation at or
 	// immediately before the boundary. Earlier uninterrupted pressure may differ.
 	end := len(limited) - 1
@@ -216,6 +215,14 @@ func applyCeiling(r *Result, limited []Sample) {
 		first--
 	}
 	window := limited[first:]
+	if c.TriggerCount == 2 {
+		applyPairCeiling(r, window)
+		return
+	}
+	if c.TriggerCount != 1 || m == nil {
+		r.Next = "Verify the generated per-replica target or CPU requests. A lone forecast, a fallback or a scaling formula needs independent demand evidence."
+		return
+	}
 	var candidate int
 	var previous int64
 	lastUpdate := window[0].At

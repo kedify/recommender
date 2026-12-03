@@ -1,0 +1,232 @@
+package scaling
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestScalerMappingMatchesEffectiveNameAndTarget(t *testing.T) {
+	for _, tc := range []struct {
+		kind, name string
+		metadata   map[string]string
+		target     int64
+	}{
+		{"kedify-http", "s1-http-lab_002Fworker", map[string]string{"scalingMetric": "requestRate"}, 100000},
+		{"kedify-envoy-http", "s1-http-lab_002Fworker", map[string]string{"scalingMetric": "concurrency", "targetValue": "5"}, 5000},
+		{"kedify-otel", "s1-lab-worker", map[string]string{"targetValue": "2.5", "clampMax": "90"}, 2500},
+		{"kedify-predictive", "s1-predicted-orders-west", map[string]string{"modelName": "orders.west", "targetValue": "10", "activationTargetValue": "1"}, 10000},
+		{"kedify-kafka", "s1-kafka-orders-west", map[string]string{"topic": "orders.west", "lagThreshold": "11", "activationLagThreshold": "1"}, 11000},
+		{"kafka", "s1-kafka-consumer-topics", map[string]string{"consumerGroup": "consumer", "activationLagThreshold": "2"}, 10000},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			var so object
+			so.Metadata.Namespace, so.Metadata.Name = "lab", "worker"
+			trigger := trigger{Type: tc.kind, Metadata: tc.metadata}
+			so.Spec.Triggers = append(so.Spec.Triggers, trigger)
+			if !matchesExternalSettings(so, 1, trigger, tc.name, tc.target) || matchesExternalSettings(so, 0, trigger, tc.name, tc.target) || matchesExternalSettings(so, 1, trigger, tc.name, tc.target+1) || matchesExternalSettings(so, 1, trigger, tc.name+"-stale", tc.target) {
+				t.Fatal(tc.name)
+			}
+		})
+	}
+	var so object
+	so.Metadata.Name = "worker"
+	a, b := trigger{Type: "kedify-http", Name: "API"}, trigger{Type: "kedify-envoy-http", Name: "B"}
+	so.Spec.Triggers = []trigger{a, b}
+	if got := httpObjectName(so, a); got != "worker-api-db974238" {
+		t.Fatal(got)
+	}
+	so.Spec.Triggers[1].Name = a.Name
+	if httpObjectName(so, a) != "" {
+		t.Fatal("duplicate HTTP names can share a route")
+	}
+	so.Spec.Triggers[1].Name = ""
+	if httpObjectName(so, a) != "" {
+		t.Fatal("unnamed overlapping HTTP routes")
+	}
+}
+
+func TestPairedCeilingThroughWire(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"queue and idle HTTP", 4},
+		{"uncorroborated forecast", 0},
+		{"corroborated forecast", 4},
+		{"alternating leaders", 4},
+		{"tie", 4},
+		{"over budget", 0},
+		{"stale winner", 0},
+		{"missing competitor", 0},
+		{"older agent", 0},
+		{"rollout", 0},
+		{"condition changed", 0},
+		{"conflicting leader", 0},
+		{"candidate changed", 0},
+		{"CPU quiet", 4},
+		{"CPU drives", 3},
+		{"CPU above target while external leads", 3},
+		{"unknown CPU denominator", 0},
+		{"three triggers", 0},
+		{"two CPU inputs", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := genericInput()
+			c := &in.Config
+			c.TriggerCount, c.Min, c.Max, c.MaxSafeReplicas = 2, 1, 2, 4
+			c.Driver = &DriverConfig{Signals: []DriverSignal{{Type: "redis", Kind: externalAverage, Target: 10000},
+				{Type: "kedify-http", Kind: externalAverage, Target: 10000}}}
+			if strings.Contains(tc.name, "forecast") {
+				c.Driver.Signals[0].Type = "kedify-predictive"
+			}
+			if strings.Contains(tc.name, "CPU") {
+				c.Driver.Signals[1] = DriverSignal{Type: "cpu", Kind: "Utilization", Target: 50, RequestMilliCPU: 100}
+			}
+			if tc.name == "two CPU inputs" {
+				c.Driver.Signals[0] = c.Driver.Signals[1]
+			}
+			if tc.name == "over budget" {
+				c.MaxSafeReplicas = 3
+			}
+			if tc.name == "three triggers" {
+				c.TriggerCount = 3
+			}
+			var rows []Reading
+			for i := range 11 {
+				at := int64(100 + 30*i)
+				s := controllerSample(at, true, at, 2, 2)
+				s.Limit = "TooManyReplicas"
+				s.LimitCurrent = true
+				s.Current = pointer(2)
+				s.CeilingLimitedSince = 90000
+				s.CeilingTargetVersion = 123
+				v, w := 17500+int64(i%2)*500, int64(0)
+				s.DriverSelection = 1
+				switch tc.name {
+				case "alternating leaders":
+					if i%2 == 1 {
+						v, w = 0, v
+						s.DriverSelection = 2
+					}
+				case "tie", "corroborated forecast":
+					w = v
+				case "stale winner":
+					v = 17500
+					w = int64(i % 2)
+				case "CPU quiet":
+					w = 45
+				case "CPU above target while external leads":
+					w = 60
+				case "CPU drives", "unknown CPU denominator", "two CPU inputs":
+					s.DriverSelection = 2
+					v = 0
+					w = 60 + int64(i%2)
+					if tc.name == "unknown CPU denominator" {
+						c.Driver.Signals[1].RequestMilliCPU = 0
+					}
+				case "rollout":
+					if i >= 6 {
+						s.CeilingTargetVersion++
+					}
+				case "condition changed":
+					if i >= 6 {
+						s.CeilingLimitedSince++
+					}
+				case "candidate changed":
+					if i == 4 {
+						v = 22000
+					}
+				case "older agent":
+					s.CeilingTargetVersion = 0
+					s.CeilingLimitedSince = 0
+				case "conflicting leader":
+					s.DriverSelection = 2
+				}
+				s.DriverReadings = []*int64{&v, &w}
+				if tc.name == "missing competitor" && i == 5 {
+					s.DriverReadings[1] = nil
+				}
+				rows = append(rows, Readings(Snapshot{Config: *c, Sample: s})...)
+			}
+			inputs, err := Histories(rows)
+			if err != nil || len(inputs) != 1 {
+				t.Fatal(err)
+			}
+			for _, r := range Findings(inputs[0], time.Unix(400, 0)) {
+				if r.Setting != ReplicaCeiling {
+					continue
+				}
+				if r.Field != "spec.maxReplicaCount" || r.Next == "" {
+					t.Fatal(r.Field, r.Next)
+				}
+				if tc.want == 0 {
+					if r.Proposed != nil {
+						t.Fatalf("unexpected %d", *r.Proposed)
+					}
+				} else if r.Proposed == nil || *r.Proposed != tc.want {
+					t.Fatal(r.Next)
+				}
+				return
+			}
+			t.Fatal("missing ceiling review")
+		})
+	}
+}
+
+func TestPairEvidenceAmbiguity(t *testing.T) {
+	for _, tc := range []struct {
+		fallback string
+		reading  int64
+		want     bool
+	}{{"", 0, false},
+		{"", 1000, true},
+		{"3.001", 1501, false},
+		{"3.001", 1502, true},
+		{"invalid", 1501, false}} {
+		tr := trigger{Type: "kedify-predictive", Metadata: map[string]string{"highMapeDefaultReturnValue": tc.fallback}}
+		if measuredForecast(tr, tc.reading, 2) != tc.want {
+			t.Fatal(tc)
+		}
+	}
+	c := Config{Max: 4, Driver: &DriverConfig{Signals: []DriverSignal{{Type: "kafka", Kind: externalAverage, Target: 3},
+		{Type: "kedify-kafka", Kind: externalAverage, Target: 2}}}}
+	v, w := int64(4), int64(0)
+	s := Sample{DriverSelection: 1, DriverReadings: []*int64{&v, &w}}
+	if _, ok := pairReplicas(c, s); ok {
+		t.Fatal("rounded winner permits five or six replicas")
+	}
+	w = 4
+	s.DriverSelection = 2
+	// The second trigger also straddles a boundary until an exact higher band is configured.
+	c.Driver.Signals[1].Target = 1000
+	w = 2000
+	if got, ok := pairReplicas(c, s); !ok || got != 8 {
+		t.Fatal(got, ok)
+	}
+}
+
+func TestPairCollectionRequiresVerifiedDenominators(t *testing.T) {
+	so, h := driverPair(t)
+	driver, selected, readings := observeDrivers(so, h)
+	driver.Signals[1].RequestMilliCPU = 100
+	snap := Snapshot{Config: Config{Max: 2, Driver: driver}, Sample: Sample{Current: pointer(2), DriverSelection: selected, DriverReadings: readings}}
+	if !pairProof(so, h, snap) {
+		t.Fatal("valid CPU percentage and absolute average")
+	}
+	h.Status.CurrentMetrics[1].Resource.Current.AverageValue = "80m"
+	if pairProof(so, h, snap) {
+		t.Fatal("mismatched CPU denominator")
+	}
+	h.Status.CurrentMetrics[1].Resource.Current.AverageValue = "0"
+	h.Status.CurrentMetrics[1].Resource.Current.AverageUtilization = pointer(0)
+	snap.Sample.DriverReadings[1] = pointer(int64(0))
+	if !pairProof(so, h, snap) {
+		t.Fatal("known zero CPU is a valid competitor")
+	}
+	so.Spec.Triggers[0].Type = "kedify-kafka"
+	so.Spec.Triggers[0].Metadata = map[string]string{"allowIdleConsumers": "true"}
+	if pairProof(so, h, snap) {
+		t.Fatal("unknown partition headroom")
+	}
+}

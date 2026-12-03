@@ -74,9 +74,9 @@ type condition struct {
 	LastTransitionTime            *time.Time
 }
 type trigger struct {
-	Type, MetricType string
-	UseCachedMetrics bool
-	Metadata         map[string]string
+	Type, MetricType, Name string
+	UseCachedMetrics       bool
+	Metadata               map[string]string
 }
 type behavior struct {
 	ScaleDown, ScaleUp struct{ StabilizationWindowSeconds *int }
@@ -456,9 +456,19 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	if safe, err := strconv.ParseInt(so.Metadata.Annotations["insights.kedify.io/max-safe-replicas"], 10, 32); err == nil && safe > 0 {
 		c.MaxSafeReplicas = int(safe)
 		c.CeilingMetric = ceilingMetric(so, selected, d)
-		if s.Sample.LimitCurrent && s.Sample.Limit == "TooManyReplicas" && c.CeilingMetric != nil {
-			s.Sample.CeilingReading = c.CeilingMetric.current(selected, c.Owner)
-			if s.Sample.CeilingReading != nil {
+		pair := c.TriggerCount == 2 && c.MaxSafeReplicas > c.Max && c.Driver != nil && len(c.Driver.Signals) == 2
+		if pair {
+			for i, t := range so.Spec.Triggers {
+				if t.Type == "cpu" {
+					c.Driver.Signals[i].RequestMilliCPU = cpuRequest(d, t.Metadata["containerName"])
+				}
+			}
+		}
+		if s.Sample.LimitCurrent && s.Sample.Limit == "TooManyReplicas" {
+			if c.CeilingMetric != nil {
+				s.Sample.CeilingReading = c.CeilingMetric.current(selected, c.Owner)
+			}
+			if s.Sample.CeilingReading != nil || (pair && pairProof(so, selected, *s)) {
 				s.Sample.CeilingTargetVersion = targetVersion(d.Metadata.ResourceVersion)
 				s.Sample.CeilingLimitedSince = limitSince(selected.Status.Conditions)
 			}
