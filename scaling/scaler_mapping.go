@@ -8,6 +8,20 @@ import (
 	"unicode"
 )
 
+func isHTTPScaler(kind string) bool {
+	return kind == "kedify-http" || kind == "kedify-envoy-http"
+}
+
+func isKafkaScaler(kind string) bool {
+	return kind == "kafka" || kind == "kedify-kafka"
+}
+
+// The HTTP gRPC bridge can combine rate and concurrency on v2.21.0-3.
+// The normal HPA snapshot cannot distinguish that path from a mode-specific reading.
+func needsMeasuredPeer(kind string) bool {
+	return kind == "kedify-predictive" || isHTTPScaler(kind)
+}
+
 func knownExternalScaler(kind string) bool {
 	switch kind {
 	case "redis", "metrics-api", "kedify-http", "kedify-envoy-http", "kedify-otel", "kedify-predictive", "kedify-kafka", "kafka":
@@ -19,7 +33,7 @@ func knownExternalScaler(kind string) bool {
 // Effective Kafka lag normally includes the partition ceiling. When idle
 // consumers are allowed the existing reads cannot establish that headroom.
 func partitionCapacityKnown(t trigger) bool {
-	if t.Type != "kafka" && t.Type != "kedify-kafka" {
+	if !isKafkaScaler(t.Type) {
 		return true
 	}
 	raw := t.Metadata["allowIdleConsumers"]

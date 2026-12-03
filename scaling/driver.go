@@ -25,11 +25,12 @@ type DriverConfig struct {
 	Issue   string         `json:"issue,omitempty"`
 }
 type DriverSignal struct {
-	HTTPMetric      string `json:"httpMetric,omitempty"`
-	RequestMilliCPU int64  `json:"requestMilliCPU,omitempty"`
-	Type            string `json:"type"`
-	Kind            string `json:"kind"`
-	Target          int64  `json:"target"`
+	PartitionBounded bool   `json:"partitionBounded,omitempty"`
+	HTTPMetric       string `json:"httpMetric,omitempty"`
+	RequestMilliCPU  int64  `json:"requestMilliCPU,omitempty"`
+	Type             string `json:"type"`
+	Kind             string `json:"kind"`
+	Target           int64  `json:"target"`
 }
 type DriverPeriod struct {
 	From      int64 `json:"from"`
@@ -317,6 +318,9 @@ func driverFinding(in Input, issue string) Result {
 			values = append(values, fmt.Sprintf("%s %s", label, reading))
 		}
 		r.Next = "Readings against targets are " + strings.Join(values, ", ") + ". " + r.Next
+		if slices.ContainsFunc(cfg.Signals, func(signal DriverSignal) bool { return isHTTPScaler(signal.Type) }) {
+			r.Next += " The HTTP HPA reading can combine request rate and concurrency."
+		}
 	}
 	return r
 }

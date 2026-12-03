@@ -459,6 +459,9 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 		pair := c.TriggerCount == 2 && c.MaxSafeReplicas > c.Max && c.Driver != nil && len(c.Driver.Signals) == 2
 		if pair {
 			for i, t := range so.Spec.Triggers {
+				if isKafkaScaler(t.Type) && isHTTPScaler(so.Spec.Triggers[1-i].Type) {
+					c.Driver.Signals[i].PartitionBounded = partitionCapacityKnown(t)
+				}
 				if t.Type == "cpu" {
 					c.Driver.Signals[i].RequestMilliCPU = cpuRequest(d, t.Metadata["containerName"])
 				}

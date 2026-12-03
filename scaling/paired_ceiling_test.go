@@ -54,6 +54,13 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		want int
 	}{
 		{"queue and idle HTTP", 4},
+		{"HTTP as the only pressure", 0},
+		{"HTTP confirmed by measured rate", 4},
+		{"Envoy HTTP confirmed by measured rate", 4},
+		{"HTTP with CPU only", 0},
+		{"forecast with HTTP as only witness", 0},
+		{"HTTP with historical Kafka", 0},
+		{"HTTP with partition-bounded Kafka", 4},
 		{"uncorroborated forecast", 0},
 		{"corroborated forecast", 4},
 		{"forecast with a quieter sibling in the same band", 0},
@@ -86,7 +93,21 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 			c := &in.Config
 			c.TriggerCount, c.Min, c.Max, c.MaxSafeReplicas = 2, 1, 2, 4
 			c.Driver = &DriverConfig{Signals: []DriverSignal{{Type: "redis", Kind: externalAverage, Target: 10000},
-				{Type: "kedify-http", Kind: externalAverage, Target: 10000}}}
+				{Type: "metrics-api", Kind: externalAverage, Target: 10000}}}
+			if strings.Contains(tc.name, "HTTP") {
+				c.Driver.Signals[0].Type = "kedify-http"
+				if tc.name == "Envoy HTTP confirmed by measured rate" {
+					c.Driver.Signals[0].Type = "kedify-envoy-http"
+				}
+				if tc.name == "queue and idle HTTP" || tc.name == "forecast with HTTP as only witness" {
+					c.Driver.Signals[0].Type = "redis"
+					c.Driver.Signals[1].Type = "kedify-http"
+				}
+				if strings.Contains(tc.name, "Kafka") {
+					c.Driver.Signals[1].Type = "kedify-kafka"
+					c.Driver.Signals[1].PartitionBounded = tc.name == "HTTP with partition-bounded Kafka"
+				}
+			}
 			if strings.Contains(tc.name, "forecast") {
 				c.Driver.Signals[0].Type = "kedify-predictive"
 			}
@@ -124,7 +145,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 					}
 				case "forecast with a quieter sibling in the same band":
 					w = 15500 + int64(i%2)*100
-				case "tie", "corroborated forecast":
+				case "tie", "corroborated forecast", "HTTP confirmed by measured rate", "Envoy HTTP confirmed by measured rate", "forecast with HTTP as only witness", "HTTP with historical Kafka", "HTTP with partition-bounded Kafka":
 					w = v
 				case "stabilized forecast first", "stabilized forecast second":
 					// The five-minute scale-down history can keep the HPA capped after

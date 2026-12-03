@@ -227,6 +227,10 @@ func applyCeiling(r *Result, limited []Sample) {
 	}
 	// Older single-trigger observations supplied the generated name but could
 	// not distinguish a forecast or attest Kafka partition capacity.
+	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-http-") {
+		r.Next = "The HTTP HPA reading can combine request rate and concurrency. Check a separately measured demand signal before raising the ceiling."
+		return
+	}
 	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-predicted-") {
 		r.Next = "A forecast alone cannot establish measured workload demand."
 		return
