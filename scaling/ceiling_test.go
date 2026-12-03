@@ -95,7 +95,7 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 }
 
 func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
-	for _, mode := range []string{"numeric", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
+	for _, mode := range []string{"numeric", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
 		t.Run(mode, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
@@ -104,6 +104,12 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 			c.CeilingMetric = &CeilingMetric{Kind: externalAverage, Name: "s0-metric-api-depth", Target: 10000}
 			if mode == "cpu numeric" || mode == "cpu larger" {
 				c.CeilingMetric = &CeilingMetric{Kind: cpuUtilization, Name: "cpu", Target: 50, RequestMilliCPU: 100}
+			}
+			if mode == "legacy forecast" {
+				c.CeilingMetric.Name = "s0-predicted-old"
+			}
+			if mode == "legacy kafka" {
+				c.CeilingMetric.Name = "s0-kafka-old"
 			}
 			if mode == "no budget" {
 				c.MaxSafeReplicas = 0

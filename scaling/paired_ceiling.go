@@ -3,6 +3,7 @@ package scaling
 import (
 	"fmt"
 	"math"
+	"strconv"
 )
 
 // Pair samples reuse the driver readings. The two continuity fields attest
@@ -12,6 +13,7 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 	if s.Current == nil || *s.Current != c.Max || driverIndex(c.Driver, s) == 0 {
 		return false
 	}
+	selected := s.DriverSelection - 1
 	for i, signal := range c.Driver.Signals {
 		t := so.Spec.Triggers[i]
 		switch signal.Kind {
@@ -19,13 +21,12 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 			if !knownExternalScaler(t.Type) {
 				return false
 			}
-			// When idle consumers are allowed the effective lag no longer
-			// establishes partition parallelism for the proposed workers.
-			if (t.Type == "kafka" || t.Type == "kedify-kafka") && t.Metadata["allowIdleConsumers"] != "" && t.Metadata["allowIdleConsumers"] != "false" {
-				return false
-			}
-			if !measuredForecast(t, *s.DriverReadings[i], c.Max) {
-				return false
+			// A substitute or unbounded lag cannot justify a higher ceiling.
+			// A valid lower-ranked reading cannot change a measured HPA winner.
+			if i == selected || c.Driver.Signals[selected].Type == "kedify-predictive" {
+				if !partitionCapacityKnown(t) || !measuredForecast(t, *s.DriverReadings[i], c.Max) {
+					return false
+				}
 			}
 		case "Utilization":
 			if signal.Type != "cpu" || !pairCPUReading(h, t, signal, *s.DriverReadings[i]) {
@@ -45,7 +46,8 @@ func measuredForecast(t trigger, reading int64, replicas int) bool {
 		return true
 	}
 	raw := t.Metadata["highMapeDefaultReturnValue"]
-	if raw == "" || raw == "0" {
+	fallback, err := strconv.ParseFloat(raw, 64)
+	if raw == "" || (err == nil && fallback == 0) {
 		return reading > 0
 	}
 	value := metricMilli(raw)
@@ -122,9 +124,6 @@ func pairReplicas(c Config, s Sample) (int, bool) {
 		if lower[ext] <= int64(c.Max) {
 			return 0, false
 		}
-		if pct > signal.Target {
-			return c.Max + 1, true
-		}
 		if lower[ext] != upper[ext] {
 			return 0, false
 		}
@@ -138,11 +137,6 @@ func pairReplicas(c Config, s Sample) (int, bool) {
 // the proposed ceiling on any pass where the HPA names a forecast as its winner.
 func corroboratesForecast(c Config, s Sample, index, candidate int) bool {
 	signal := c.Driver.Signals[index]
-	if signal.Type == "cpu" {
-		m := CeilingMetric{Kind: cpuUtilization, Target: signal.Target, RequestMilliCPU: signal.RequestMilliCPU}
-		n, ok := m.replicas(c.Max, *s.DriverReadings[index])
-		return ok && n == candidate
-	}
 	if signal.Kind != externalAverage || signal.Type == "kedify-predictive" {
 		return false
 	}
@@ -195,7 +189,7 @@ func applyPairCeiling(r *Result, window []Sample) {
 		selected := s.DriverSelection - 1
 		forecastLeads := c.Driver.Signals[selected].Type == "kedify-predictive"
 		if forecastLeads && !corroboratesForecast(c, s, 1-selected, candidate) {
-			r.Next = "The forecast reached the cap. Wait for measured demand from the other trigger to support the same increase."
+			r.Next = "The forecast reached the cap. Wait for a measured external trigger to support the same increase."
 			return
 		}
 		if forecastLeads {
@@ -203,20 +197,18 @@ func applyPairCeiling(r *Result, window []Sample) {
 			other := c.Driver.Signals[1-selected]
 			upper := int64(c.Max) * *s.DriverReadings[selected]
 			leastSelectedForecast = min(leastSelectedForecast, float64(upper)/float64(forecast.Target))
-			if other.Kind == externalAverage {
-				lower := int64(c.Max)*(*s.DriverReadings[1-selected]-1) + 1
-				greatestMeasured = max(greatestMeasured, float64(lower)/float64(other.Target))
-			}
+			lower := int64(c.Max)*(*s.DriverReadings[1-selected]-1) + 1
+			greatestMeasured = max(greatestMeasured, float64(lower)/float64(other.Target))
 		} else {
 			measuredSelected = true
 		}
 		for j, reading := range s.DriverReadings {
 			required := j == selected || forecastLeads
+			changes[j].observe(s.At, *reading)
 			if required && i > 0 && s.At-changes[j].last > MaxGap.Milliseconds() {
 				r.Next = "Wait for fresh updates from the triggers supporting the higher ceiling."
 				return
 			}
-			changes[j].observe(s.At, *reading)
 			changes[j].used = changes[j].used || required
 		}
 	}
@@ -226,7 +218,7 @@ func applyPairCeiling(r *Result, window []Sample) {
 	}
 	for _, v := range changes {
 		if v.used && (!v.rose || !v.fell) {
-			r.Next = "Observe demand rising and falling within the same replica band for each trigger that leads."
+			r.Next = "Wait for fresh rises and falls in each leading signal while the higher replica count stays consistent."
 			return
 		}
 	}
