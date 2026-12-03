@@ -178,7 +178,7 @@ var nvidiaCanaryProfiles = map[string]struct{ minMiB, maxMiB float64 }{
 	"Tesla T4":       {15360, 15360},
 }
 
-func evaluateGPU(f *Finding, workers int) {
+func evaluateGPU(f *Finding, workers int, restarting bool) {
 	for _, r := range f.Readings {
 		if r.Source == amdDeviceMetrics || (r.Signal == "allocation" && strings.HasPrefix(r.Profile, "amd.com/")) {
 			observeAMD(f, workers)
@@ -270,6 +270,9 @@ func evaluateGPU(f *Finding, workers int) {
 	switch {
 	case residentIdle:
 		return
+	case restarting:
+		f.Missing = append(f.Missing, "running container lifetime for GPU sizing")
+		f.Summary = "Hold GPU sizing until the container is running again"
 	case idle != 1 || active != 1:
 		f.Summary = "Keep GPU count; the window does not show one unused and one active device"
 	case queue.Max > 0:

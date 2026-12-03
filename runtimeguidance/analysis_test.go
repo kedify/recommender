@@ -589,7 +589,7 @@ func TestScopedInventoryHolds(t *testing.T) {
 		gpuConflict, restarting  bool
 	}{
 		{"GPU inventory mismatch", "held", "observed", true, false},
-		{"JVM restart", "proposal", "held", false, true},
+		{"same container restarting", "held", "held", false, true},
 		{"both", "held", "held", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -686,7 +686,25 @@ func TestExclusiveBoundary(t *testing.T) {
 	}
 }
 
+func TestOwnershipChangeExactlyAtWindowStart(t *testing.T) {
+	input := gpu()
+	for i := range input {
+		if input[i].Signal == "allocation" || input[i].Signal == "exclusive" {
+			earlier := analysis.Sample{Timestamp: at - Window.Milliseconds() - 1000, Value: 0}
+			input[i].Values = append([]analysis.Sample{earlier}, input[i].Values...)
+		}
+	}
+	f := Analyze(target(), input)[0]
+	if f.State != "proposal" || f.ResourceHours == nil || *f.ResourceHours != .5 {
+		t.Fatal(f)
+	}
+}
+
 func TestPartialMismatchRejectsImpossibleGauges(t *testing.T) {
+	limits := []Series{series("heap_max", 512<<20, ""), series("container_limit", 256<<20, "")}
+	if f := Analyze(target(), append(limits, series("heap_used", 100<<20, "")))[0]; f.State != "mismatch" {
+		t.Fatal(f)
+	}
 	for _, s := range []Series{series("heap_used", 600<<20, ""), series("container_working_set", 300<<20, "")} {
 		input := []Series{series("heap_max", 512<<20, ""), series("container_limit", 256<<20, ""), s}
 		if f := Analyze(target(), input)[0]; f.State != "held" || f.Proposed != 0 {
@@ -720,5 +738,19 @@ func TestRuntimeEvidenceBoundary(t *testing.T) {
 				t.Fatal("boundary substituted for unknown container start")
 			}
 		}
+	}
+}
+
+func TestGPUBackoffFollowsCurrentContainerStatus(t *testing.T) {
+	marker := series("jvm_expected", 1, "")
+	backoff := series("jvm_restart_backoff", 3, "")
+	f := Analyze(target(), append(gpu(), marker, backoff))[0]
+	if f.State != "held" || f.ResourceHours == nil || *f.ResourceHours != 0.5 || !slices.Contains(f.Missing, "running container lifetime for GPU sizing") {
+		t.Fatal(f)
+	}
+	backoff.Values[len(backoff.Values)-1].Timestamp--
+	f = Analyze(target(), append(gpu(), marker, backoff))[0]
+	if f.State != "proposal" {
+		t.Fatal(f)
 	}
 }

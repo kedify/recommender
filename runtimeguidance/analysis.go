@@ -243,21 +243,25 @@ func analyze(scope Scope, input []Series, keepTimes bool) []Finding {
 		}
 		groups[group] = append(groups[group], r)
 	}
+	// Backoff and its JVM marker must come from the same inventory pass.
+	// An old or ambiguous marker cannot block either resource after recovery.
+	restarting := scope.JVMRestarting
+	if rows, ok := groups["jvm"]; ok {
+		rows = slices.DeleteFunc(rows, func(r Reading) bool {
+			return r.Signal == "jvm_restart_backoff" && (ambiguousJVMStatus[r.PodUID] || jvmMarkerTimes[r.PodUID] != r.LastAt)
+		})
+		if len(rows) == 0 && !invalid["jvm"] {
+			delete(groups, "jvm")
+		} else {
+			groups["jvm"] = rows
+			restarting = restarting || slices.ContainsFunc(rows, func(r Reading) bool { return r.Signal == "jvm_restart_backoff" })
+		}
+	}
 	var out []Finding
 	for _, group := range []string{"gpu", "jvm"} {
 		rows, ok := groups[group]
 		if !ok {
 			continue
-		}
-		if group == "jvm" {
-			// A backoff and the marker for its JVM container must come from the same
-			// inventory pass. A newer marker, including one after recovery, clears it.
-			rows = slices.DeleteFunc(rows, func(r Reading) bool {
-				return r.Signal == "jvm_restart_backoff" && (ambiguousJVMStatus[r.PodUID] || jvmMarkerTimes[r.PodUID] != r.LastAt)
-			})
-			if len(rows) == 0 && !invalid[group] {
-				continue
-			}
 		}
 		slices.SortFunc(rows, func(a, b Reading) int {
 			return strings.Compare(a.PodUID+"/"+a.Signal+"/"+a.Device, b.PodUID+"/"+b.Signal+"/"+b.Device)
@@ -266,7 +270,7 @@ func analyze(scope Scope, input []Series, keepTimes bool) []Finding {
 		if !scope.Complete {
 			f.Missing = append(f.Missing, "fresh, complete revision inventory")
 		}
-		if group == "jvm" && (scope.JVMRestarting || slices.ContainsFunc(rows, func(r Reading) bool { return r.Signal == "jvm_restart_backoff" })) {
+		if group == "jvm" && restarting {
 			f.Missing = append(f.Missing, "running JVM container lifetime")
 		}
 		if group == "jvm" && len(scope.CurrentPods) != 1 {
@@ -296,7 +300,7 @@ func analyze(scope Scope, input []Series, keepTimes bool) []Finding {
 			if scope.GPUAllocationConflict {
 				f.Summary = "Hold GPU sizing until the allocation matches the current Pod inventory"
 			} else {
-				evaluateGPU(&f, len(scope.CurrentPods))
+				evaluateGPU(&f, len(scope.CurrentPods), restarting)
 			}
 		} else {
 			evaluateJVM(&f, scope.MemoryLimitBytes, jvmMemory)
