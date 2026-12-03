@@ -23,7 +23,7 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 			}
 			// A substitute or unbounded lag cannot justify a higher ceiling.
 			// A valid lower-ranked reading cannot change a measured HPA winner.
-			if i == selected || c.Driver.Signals[selected].Type == "kedify-predictive" {
+			if i == selected || needsMeasuredPeer(c.Driver.Signals[selected].Type) {
 				if !partitionCapacityKnown(t) || !measuredForecast(t, *s.DriverReadings[i], c.Max) {
 					return false
 				}
@@ -133,11 +133,10 @@ func pairReplicas(c Config, s Sample) (int, bool) {
 	return int(hi), lo == hi && hi > int64(c.Max) && upper[selected] >= hi
 }
 
-// A forecast can explain a cap. A measured sibling must independently justify
-// the proposed ceiling on any pass where the HPA names a forecast as its winner.
-func corroboratesForecast(c Config, s Sample, index, candidate int) bool {
+// A forecast or a potentially mixed HTTP reading cannot establish the count alone.
+func measuredExternalSupports(c Config, s Sample, index, candidate int) bool {
 	signal := c.Driver.Signals[index]
-	if signal.Kind != externalAverage || signal.Type == "kedify-predictive" {
+	if signal.Kind != externalAverage || needsMeasuredPeer(signal.Type) {
 		return false
 	}
 	low, high, ok := externalBand(c.Max, *s.DriverReadings[index], signal.Target)
@@ -173,7 +172,7 @@ func applyPairCeiling(r *Result, window []Sample) {
 	// An external metric the HPA selected while capped was outside its
 	// scale-up tolerance. Compare rounded bounds across this same HPA epoch
 	// without assuming a cluster-wide tolerance value.
-	leastSelectedForecast := math.Inf(1)
+	leastSelectedPressure := math.Inf(1)
 	var greatestMeasured float64
 	for i, s := range window {
 		if !stableCeilingSample(c, s, window[0]) || driverIndex(c.Driver, s) == 0 {
@@ -187,23 +186,38 @@ func applyPairCeiling(r *Result, window []Sample) {
 		}
 		candidate = n
 		selected := s.DriverSelection - 1
-		forecastLeads := c.Driver.Signals[selected].Type == "kedify-predictive"
-		if forecastLeads && !corroboratesForecast(c, s, 1-selected, candidate) {
+		leader := c.Driver.Signals[selected].Type
+		other := c.Driver.Signals[1-selected]
+		needsPeer := needsMeasuredPeer(leader)
+		if isHTTPScaler(leader) && isKafkaScaler(other.Type) && !other.PartitionBounded {
+			r.Next = "Verify Kafka partition capacity before using lag to corroborate the HTTP reading."
+			return
+		}
+		if needsPeer && !measuredExternalSupports(c, s, 1-selected, candidate) {
+			if isHTTPScaler(leader) {
+				r.Next = "The HTTP HPA reading can combine request rate and concurrency. A separately measured external trigger must support the same ceiling."
+				return
+			}
 			r.Next = "The forecast reached the cap. Wait for a measured external trigger to support the same increase."
 			return
 		}
-		if forecastLeads {
-			forecast := c.Driver.Signals[selected]
-			other := c.Driver.Signals[1-selected]
+		// An ambiguous HTTP competitor must not resolve the named measured
+		// leader's rounding interval.
+		if isHTTPScaler(other.Type) && !needsPeer && c.Driver.Signals[selected].Kind == externalAverage && !measuredExternalSupports(c, s, selected, candidate) {
+			r.Next = "The measured trigger's rounded reading does not independently establish a higher ceiling."
+			return
+		}
+		if needsPeer {
+			selectedSignal := c.Driver.Signals[selected]
 			upper := int64(c.Max) * *s.DriverReadings[selected]
-			leastSelectedForecast = min(leastSelectedForecast, float64(upper)/float64(forecast.Target))
+			leastSelectedPressure = min(leastSelectedPressure, float64(upper)/float64(selectedSignal.Target))
 			lower := int64(c.Max)*(*s.DriverReadings[1-selected]-1) + 1
 			greatestMeasured = max(greatestMeasured, float64(lower)/float64(other.Target))
 		} else {
 			measuredSelected = true
 		}
 		for j, reading := range s.DriverReadings {
-			required := j == selected || forecastLeads
+			required := j == selected || needsPeer
 			changes[j].observe(s.At, *reading)
 			if required && i > 0 && s.At-changes[j].last > MaxGap.Milliseconds() {
 				r.Next = "Wait for fresh updates from the triggers supporting the higher ceiling."
@@ -212,8 +226,8 @@ func applyPairCeiling(r *Result, window []Sample) {
 			changes[j].used = changes[j].used || required
 		}
 	}
-	if !measuredSelected && greatestMeasured <= leastSelectedForecast {
-		r.Next = "The forecast led throughout. Wait for the measured trigger to drive scaling or exceed pressure the HPA acted on."
+	if !measuredSelected && greatestMeasured <= leastSelectedPressure {
+		r.Next = "Wait for the measured trigger to drive scaling or exceed pressure the HPA acted on."
 		return
 	}
 	for _, v := range changes {
@@ -230,6 +244,12 @@ func applyPairCeiling(r *Result, window []Sample) {
 	r.Points = controllerPoints(window)
 	r.Proposed = pointer(candidate)
 	r.Reason = fmt.Sprintf("At %d ready replicas for five minutes, the HPA was limited and the two trigger readings supported a ceiling of %d.", c.Max, candidate)
+	for i, signal := range c.Driver.Signals {
+		if isHTTPScaler(signal.Type) {
+			r.Reason = fmt.Sprintf("The HPA was capped at %d ready replicas for five minutes. The separate %s trigger supports %d replicas.", c.Max, c.Driver.Signals[1-i].Type, candidate)
+			break
+		}
+	}
 	r.Next = fmt.Sprintf("Review spec.maxReplicaCount within the approved ceiling of %d. Recheck demand after the change.", c.MaxSafeReplicas)
 }
 
