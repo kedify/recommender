@@ -135,6 +135,13 @@ func Analyze(scope Scope, input []Series) []Finding {
 	hours := 0.0
 	allocated := false
 	allocationAmbiguous := false
+	reject := func(group, signal string) {
+		if signal == "allocation" {
+			allocationAmbiguous = true
+		} else {
+			invalid[group] = true
+		}
+	}
 	seen := map[[3]string]bool{}
 	jvmMarkerTimes := map[string]int64{}
 	ambiguousJVMStatus := map[string]bool{}
@@ -170,21 +177,18 @@ func Analyze(scope Scope, input []Series) []Finding {
 			groups[group] = nil
 		}
 		if (s.Signal == "single_device_capacity" || s.Signal == "representative_peak") && (s.WorkloadUID != t.WorkloadUID || s.Revision != t.Release || s.Profile == "") {
-			invalid[group] = true
+			reject(group, s.Signal)
 			continue
 		}
 		if (s.Source == "dcgm" || s.Source == amdDeviceMetrics || s.Signal == "exclusive") && (s.Device == "" || len(s.Device) > 96) {
-			invalid[group] = true
+			reject(group, s.Signal)
 			continue
 		}
 		// Allocation is the Kubernetes container total. Device-scoped readings
 		// cannot establish a second allocation or participate in its integral.
 		deviceAllocation := s.Signal == "allocation" && s.Device != ""
 		if deviceAllocation || !Supports(s.Signal, s.Source) || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
-			invalid[group] = true
-			if s.Signal == "allocation" {
-				allocationAmbiguous = true
-			}
+			reject(group, s.Signal)
 			continue
 		}
 		key := [3]string{s.PodUID, s.Signal, s.Device}
@@ -192,19 +196,13 @@ func Analyze(scope Scope, input []Series) []Finding {
 			if nativeStatus {
 				ambiguousJVMStatus[s.PodUID] = true
 			}
-			if s.Signal == "allocation" {
-				allocationAmbiguous = true
-			}
-			invalid[group] = true
+			reject(group, s.Signal)
 			continue
 		}
 		seen[key] = true
 		r, integral, ok := summarize(scope.At, start, s, def)
 		if !ok {
-			if s.Signal == "allocation" {
-				allocationAmbiguous = true
-			}
-			invalid[group] = true
+			reject(group, s.Signal)
 			continue
 		}
 		if s.Signal == "allocation" {
@@ -250,7 +248,8 @@ func Analyze(scope Scope, input []Series) []Finding {
 		}
 		if group == "gpu" && allocationAmbiguous {
 			f.Missing = append(f.Missing, "one valid container-level GPU allocation per Pod")
-		} else if invalid[group] {
+		}
+		if invalid[group] {
 			f.Missing = append(f.Missing, "valid, uniquely attributed input streams")
 		}
 		if group == "jvm" {

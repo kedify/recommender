@@ -349,8 +349,23 @@ func TestGPUAllocationBelongsToContainer(t *testing.T) {
 			}
 		})
 	}
+	// Invalid source and device labels still describe an ambiguous allocation in this scope.
+	foreignSource := valid[0]
+	foreignSource.Source = "dcgm"
+	f := Analyze(target(), append(slices.Clone(valid), foreignSource))[0]
+	if f.State != "held" || f.ResourceHours != nil || !slices.Contains(f.Missing, "one valid container-level GPU allocation per Pod") {
+		t.Fatalf("malformed allocation exposed measured hours: %+v", f)
+	}
+
+	untaggedDevice := valid[1]
+	untaggedDevice.Device = ""
+	f = Analyze(target(), append(slices.Clone(valid), tagged, untaggedDevice))[0]
+	if !slices.Contains(f.Missing, "one valid container-level GPU allocation per Pod") || !slices.Contains(f.Missing, "valid, uniquely attributed input streams") {
+		t.Fatalf("independent attribution errors were hidden: %v", f.Missing)
+	}
+
 	tagged.Revision = "previous"
-	f := Analyze(target(), append(slices.Clone(valid), tagged))[0]
+	f = Analyze(target(), append(slices.Clone(valid), tagged))[0]
 	if f.State != "proposal" || f.Proposed != 1 || f.ResourceHours == nil || *f.ResourceHours != 0.5 {
 		t.Fatalf("foreign allocation altered current evidence: %+v", f)
 	}
