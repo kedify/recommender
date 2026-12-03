@@ -105,8 +105,14 @@ func evaluateJVM(f *Finding, specLimit float64, gauges map[string][]analysis.Sam
 		(resident.Samples > 0 && working.Max > resident.Max)
 	if mismatch && !invalidMemory {
 		f.State = "mismatch"
-		f.Summary = fmt.Sprintf("The effective heap maximum of %s MiB exceeds the container limit of %s MiB",
-			strconv.FormatFloat(ceiling.Last/(1<<20), 'f', -1, 64), strconv.FormatFloat(limit.Last/(1<<20), 'f', -1, 64))
+		heapMiB := math.Round(ceiling.Last/(1<<20)*100) / 100
+		limitMiB := math.Round(limit.Last/(1<<20)*100) / 100
+		if heapMiB == limitMiB {
+			f.Summary = fmt.Sprintf("The effective heap maximum of %.0f bytes exceeds the container limit of %.0f bytes", ceiling.Last, limit.Last)
+		} else {
+			f.Summary = fmt.Sprintf("The effective heap maximum of %s MiB exceeds the container limit of %s MiB",
+				strconv.FormatFloat(heapMiB, 'f', -1, 64), strconv.FormatFloat(limitMiB, 'f', -1, 64))
+		}
 		return
 	}
 	if len(f.Missing) > 0 {

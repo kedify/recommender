@@ -407,6 +407,44 @@ func TestJVMHeapLimitMismatch(t *testing.T) {
 	}
 }
 
+func TestJVMPartialMismatchEvidence(t *testing.T) {
+	s := target()
+	s.MemoryLimitBytes = 500_000_000
+	limits := []Series{series("heap_max", 512<<20, ""), series("container_limit", 499_998_720, "")}
+	f := Analyze(s, limits)[0]
+	if f.State != "mismatch" || !strings.Contains(f.Summary, "476.84 MiB") {
+		t.Fatal(f)
+	}
+	limits[0] = series("heap_max", 500_000_000, "")
+	f = Analyze(s, limits)[0]
+	if !strings.Contains(f.Summary, "500000000 bytes") || !strings.Contains(f.Summary, "499998720 bytes") {
+		t.Fatal(f)
+	}
+	f = Analyze(s, append(limits, series("container_used", 512<<20, "")))[0]
+	if f.State != "held" || f.Proposed != 0 {
+		t.Fatal(f)
+	}
+}
+
+func TestJVMNativeOnlyBackoff(t *testing.T) {
+	scope := target()
+	scope.Complete = false
+	scope.CurrentPods["p"] = 0
+	marker := series("jvm_expected", 1, "")
+	backoff := series("jvm_restart_backoff", 3, "")
+	if findings := Analyze(scope, []Series{backoff}); len(findings) != 0 {
+		t.Fatal(findings)
+	}
+	f := Analyze(scope, []Series{marker, backoff})[0]
+	if f.State != "held" || f.Proposed != 0 || !strings.Contains(f.Summary, "restart count 3") {
+		t.Fatal(f)
+	}
+	f = Analyze(scope, []Series{marker, backoff, marker})[0]
+	if strings.Contains(f.Summary, "backing off") || f.Proposed != 0 {
+		t.Fatal(f)
+	}
+}
+
 func TestJVMRestartBackoff(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
