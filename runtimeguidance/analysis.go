@@ -177,7 +177,10 @@ func Analyze(scope Scope, input []Series) []Finding {
 			invalid[group] = true
 			continue
 		}
-		if !Supports(s.Signal, s.Source) || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
+		// Allocation is the Kubernetes container total. Device-scoped readings
+		// cannot establish a second allocation or participate in its integral.
+		deviceAllocation := s.Signal == "allocation" && s.Device != ""
+		if deviceAllocation || !Supports(s.Signal, s.Source) || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
 			invalid[group] = true
 			if s.Signal == "allocation" {
 				allocationAmbiguous = true
@@ -245,7 +248,9 @@ func Analyze(scope Scope, input []Series) []Finding {
 		if group == "jvm" && len(scope.CurrentPods) != 1 {
 			f.Missing = append(f.Missing, "one current worker for a numeric change")
 		}
-		if invalid[group] {
+		if group == "gpu" && allocationAmbiguous {
+			f.Missing = append(f.Missing, "one valid container-level GPU allocation per Pod")
+		} else if invalid[group] {
 			f.Missing = append(f.Missing, "valid, uniquely attributed input streams")
 		}
 		if group == "jvm" {

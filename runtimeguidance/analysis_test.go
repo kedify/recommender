@@ -325,6 +325,37 @@ func TestResourceHoursIndependentOfDeviceFeed(t *testing.T) {
 	}
 }
 
+func TestGPUAllocationBelongsToContainer(t *testing.T) {
+	valid := gpu()
+	tagged := valid[0]
+	tagged.Device = "GPU-a"
+	for _, tc := range []struct {
+		name  string
+		input []Series
+	}{
+		{"extra tagged stream first", append([]Series{tagged}, valid...)},
+		{"extra tagged stream last", append(slices.Clone(valid), tagged)},
+		{"only tagged allocation", append([]Series{tagged}, valid[1:]...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := Analyze(target(), tc.input)[0]
+			if f.State != "held" || f.Proposed != 0 || f.ResourceHours != nil || !slices.Contains(f.Missing, "one valid container-level GPU allocation per Pod") {
+				t.Fatalf("ambiguous allocation: state=%s proposed=%g hours=%v missing=%v", f.State, f.Proposed, f.ResourceHours, f.Missing)
+			}
+			for _, r := range f.Readings {
+				if r.Signal == "allocation" && r.Device != "" {
+					t.Fatal("device-labeled allocation retained", r)
+				}
+			}
+		})
+	}
+	tagged.Revision = "previous"
+	f := Analyze(target(), append(slices.Clone(valid), tagged))[0]
+	if f.State != "proposal" || f.Proposed != 1 || f.ResourceHours == nil || *f.ResourceHours != 0.5 {
+		t.Fatalf("foreign allocation altered current evidence: %+v", f)
+	}
+}
+
 func TestLowDutyCycleUsesObservedSamples(t *testing.T) {
 	input := gpu()
 	for i := range input[1].Values {
