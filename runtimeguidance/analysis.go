@@ -80,17 +80,27 @@ type Reading struct {
 	// GPUInventory records the native allocation check that qualified a count trial.
 	GPUInventory string `json:"gpuInventory,omitempty"`
 }
+
+// TrialConfidence measures coverage of the required inputs to a qualified canary.
+type TrialConfidence struct {
+	Score          int     `json:"score"`
+	Coverage       float64 `json:"coverage"`
+	LimitingSignal string  `json:"limitingSignal"`
+	LimitingDevice string  `json:"limitingDevice,omitempty"`
+}
+
 type Finding struct {
-	Resource      string    `json:"resource"`
-	State         string    `json:"state"`
-	Summary       string    `json:"summary"`
-	Missing       []string  `json:"missing,omitempty"`
-	Readings      []Reading `json:"readings,omitempty"`
-	Original      float64   `json:"original,omitempty"`
-	Proposed      float64   `json:"proposed,omitempty"`
-	Unit          string    `json:"unit,omitempty"`
-	ResourceHours *float64  `json:"resourceHours,omitempty"`
-	At            int64     `json:"at"`
+	TrialConfidence *TrialConfidence `json:"trialConfidence,omitempty"`
+	Resource        string           `json:"resource"`
+	State           string           `json:"state"`
+	Summary         string           `json:"summary"`
+	Missing         []string         `json:"missing,omitempty"`
+	Readings        []Reading        `json:"readings,omitempty"`
+	Original        float64          `json:"original,omitempty"`
+	Proposed        float64          `json:"proposed,omitempty"`
+	Unit            string           `json:"unit,omitempty"`
+	ResourceHours   *float64         `json:"resourceHours,omitempty"`
+	At              int64            `json:"at"`
 }
 type definition struct{ resource, source, origin, unit string }
 
@@ -384,18 +394,39 @@ func summarize(at, start int64, s Series, d definition, keepTimes bool) (Reading
 	return r, integral, r.Samples > 0
 }
 
-func require(f *Finding, signal, device string) Reading {
-	for _, r := range f.Readings {
+// Record only streams used by the policy. Each gate uses the existing coverage,
+// freshness and continuity checks even for findings that never become a trial.
+type requiredReadings struct {
+	finding *Finding
+	weakest *Reading
+}
+
+func (inputs *requiredReadings) require(signal, device string) Reading {
+	f := inputs.finding
+	for i := range f.Readings {
+		r := &f.Readings[i]
 		if r.Signal != signal || r.Device != device {
 			continue
 		}
 		if r.Coverage < 0.90 || f.At-r.LastAt > maxGap.Milliseconds() || r.Gap {
 			f.Missing = append(f.Missing, "recent 15-minute coverage for "+signal)
 		}
-		return r
+		if inputs.weakest == nil || r.Coverage < inputs.weakest.Coverage {
+			inputs.weakest = r
+		}
+		return *r
 	}
 	f.Missing = append(f.Missing, signal)
 	return Reading{}
+}
+
+// Qualified trials have passed every gate, including at least 90% coverage.
+func (inputs *requiredReadings) trialConfidence() *TrialConfidence {
+	r := inputs.weakest
+	return &TrialConfidence{
+		Score: int(math.Floor(95 * r.Coverage)), Coverage: r.Coverage,
+		LimitingSignal: r.Signal, LimitingDevice: r.Device,
+	}
 }
 
 // CurrentScope verifies that the analyzed inventory belongs to this evaluation.

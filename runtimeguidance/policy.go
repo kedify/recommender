@@ -51,31 +51,32 @@ func compareMemory(part, total Reading, gauges map[string][]analysis.Sample) (co
 }
 
 func evaluateJVM(f *Finding, specLimit float64, gauges map[string][]analysis.Sample) {
-	ceiling := require(f, "heap_max", "")
-	limit := require(f, "container_limit", "")
+	inputs := requiredReadings{finding: f}
+	ceiling := inputs.require("heap_max", "")
+	limit := inputs.require("container_limit", "")
 	limitsVerified := ceiling.Min > 0 && ceiling.Min == ceiling.Max && limit.Min > 0 && limit.Min == limit.Max &&
 		(limit.Last == specLimit || limit.Last == math.Floor(specLimit/4096)*4096)
 	mismatch := len(f.Missing) == 0 && limitsVerified && ceiling.Last > limit.Last
-	used := require(f, "heap_used", "")
-	committed := require(f, "heap_committed", "")
+	used := inputs.require("heap_used", "")
+	committed := inputs.require("heap_committed", "")
 	native, direct := Reading{}, Reading{}
 	for _, r := range f.Readings {
 		switch r.Signal {
 		case "nonheap_used":
-			native = require(f, r.Signal, "")
+			native = inputs.require(r.Signal, "")
 		case "direct_used":
-			direct = require(f, r.Signal, "")
+			direct = inputs.require(r.Signal, "")
 		}
 	}
 	if native.Samples == 0 && direct.Samples == 0 {
 		f.Missing = append(f.Missing, "non-heap or direct memory")
 	}
-	gc := require(f, "gc_fraction", "")
-	resident := require(f, "container_used", "")
+	gc := inputs.require("gc_fraction", "")
+	resident := inputs.require("container_used", "")
 	var working Reading
 	for _, r := range f.Readings {
 		if r.Signal == "container_working_set" {
-			working = require(f, r.Signal, "")
+			working = inputs.require(r.Signal, "")
 			break
 		}
 	}
@@ -135,6 +136,7 @@ func evaluateJVM(f *Finding, specLimit float64, gauges map[string][]analysis.Sam
 			return
 		}
 		f.State = "proposal"
+		f.TrialConfidence = inputs.trialConfidence()
 		f.Original = limit.Last
 		f.Proposed = math.Floor(limit.Last*1.125/(1<<20)) * (1 << 20)
 		f.Unit = "bytes"
@@ -188,7 +190,8 @@ func evaluateGPU(f *Finding, workers int, restarting bool) {
 	if workers != 1 {
 		f.Missing = append(f.Missing, "one current worker for a numeric change")
 	}
-	allocation := require(f, "allocation", "")
+	inputs := requiredReadings{finding: f}
+	allocation := inputs.require("allocation", "")
 	var devices []string
 	for _, r := range f.Readings {
 		// Workers can carry different extended resources. A partition or an
@@ -217,13 +220,13 @@ func evaluateGPU(f *Finding, workers int, restarting bool) {
 	var profile string
 	var deviceMemory float64
 	for _, device := range devices {
-		u := require(f, "utilization", device)
-		used := require(f, "framebuffer_used", device)
+		u := inputs.require("utilization", device)
+		used := inputs.require("framebuffer_used", device)
 		if u.Samples > 0 && used.Samples > 0 && u.Max == 0 && used.Min >= 1024 {
 			residentIdle = true
 		}
-		total := require(f, "framebuffer_total", device)
-		exclusive := require(f, "exclusive", device)
+		total := inputs.require("framebuffer_total", device)
+		exclusive := inputs.require("exclusive", device)
 		if exclusive.Min != 1 || exclusive.Max != 1 || exclusive.Profile != u.Profile {
 			f.Missing = append(f.Missing, "exclusive device assignment")
 		}
@@ -251,10 +254,10 @@ func evaluateGPU(f *Finding, workers int, restarting bool) {
 	if residentIdle {
 		f.Summary = "Idle compute still holds framebuffer memory; keep the GPU"
 	}
-	queue := require(f, "queue", "")
-	throughput := require(f, "throughput", "")
-	capacity := require(f, "single_device_capacity", "")
-	peak := require(f, "representative_peak", "")
+	queue := inputs.require("queue", "")
+	throughput := inputs.require("throughput", "")
+	capacity := inputs.require("single_device_capacity", "")
+	peak := inputs.require("representative_peak", "")
 	if (capacity.Samples > 0 && capacity.Profile != profile) || (peak.Samples > 0 && peak.Profile != profile) {
 		f.Missing = append(f.Missing, "one-device trial and demand history for the same GPU model")
 	}
@@ -289,6 +292,7 @@ func evaluateGPU(f *Finding, workers int, restarting bool) {
 	if f.State != "proposal" {
 		return
 	}
+	f.TrialConfidence = inputs.trialConfidence()
 	f.Original = 2
 	f.Proposed = 1
 	f.Unit = "devices"
@@ -312,7 +316,8 @@ func observeAMD(f *Finding, workers int) {
 		pod := Finding{At: f.At, Readings: rows[:end]}
 		rows = rows[end:]
 		observedPods++
-		allocation := require(&pod, "allocation", "")
+		inputs := requiredReadings{finding: &pod}
+		allocation := inputs.require("allocation", "")
 		if allocation.Profile != "amd.com/gpu" {
 			pod.Missing = append(pod.Missing, "whole AMD GPU allocation")
 		}
@@ -336,9 +341,9 @@ func observeAMD(f *Finding, workers int) {
 				pod.Missing = append(pod.Missing, "unambiguous AMD device ownership")
 			}
 			owners[device] = uid
-			u := require(&pod, "utilization", device)
-			used := require(&pod, "framebuffer_used", device)
-			total := require(&pod, "framebuffer_total", device)
+			u := inputs.require("utilization", device)
+			used := inputs.require("framebuffer_used", device)
+			total := inputs.require("framebuffer_total", device)
 			if u.Profile == "" || u.Profile != used.Profile || u.Profile != total.Profile || total.Min <= 0 || total.Min != total.Max || used.Max > total.Min {
 				pod.Missing = append(pod.Missing, "consistent AMD model and memory capacity")
 			}

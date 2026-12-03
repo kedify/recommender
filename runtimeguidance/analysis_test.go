@@ -32,6 +32,17 @@ func series(signal string, v float64, device string) Series {
 func jvm() []Series {
 	return []Series{series("heap_used", 50<<20, ""), series("heap_committed", 72<<20, ""), series("heap_max", 128<<20, ""), series("nonheap_used", 18<<20, ""), series("direct_used", 8<<20, ""), series("gc_fraction", 0.001, ""), series("container_used", 90<<20, ""), series("container_limit", 256<<20, ""), series("container_working_set", 64<<20, "")}
 }
+func pressuredJVM() []Series {
+	s := jvm()
+	s[0] = series("heap_used", 232<<20, "")
+	s[1] = series("heap_committed", 240<<20, "")
+	s[2] = series("heap_max", 240<<20, "")
+	s[5] = series("gc_fraction", 0.08, "")
+	s[6] = series("container_used", 245<<20, "")
+	s[8] = series("container_working_set", 241<<20, "")
+	return s
+}
+
 func gpu() []Series {
 	return []Series{series("allocation", 2, ""), series("utilization", 45, "GPU-a"), series("framebuffer_used", 28000, "GPU-a"), series("framebuffer_total", 81920, "GPU-a"), series("utilization", 0, "GPU-b"), series("framebuffer_used", 0, "GPU-b"), series("framebuffer_total", 81920, "GPU-b"), series("queue", 0, ""), series("throughput", 10, ""), series("single_device_capacity", 16, ""), series("exclusive", 1, "GPU-a"), series("exclusive", 1, "GPU-b"), series("representative_peak", 12, "")}
 }
@@ -64,7 +75,7 @@ func TestGPUBounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := Analyze(target(), tc.change(gpu()))[0]
-			if f.State != tc.state {
+			if f.State != tc.state || (f.TrialConfidence != nil) != (tc.state == "proposal") {
 				t.Fatalf("%s: %s %v", f.State, f.Summary, f.Missing)
 			}
 			if f.State == "proposal" && (f.Proposed != 1 || f.ResourceHours == nil || *f.ResourceHours != 0.5) {
@@ -240,15 +251,7 @@ func TestJVM(t *testing.T) {
 		{"historical heap exceeded ceiling", "held", func(_ *Scope, s []Series) []Series { s[0].Values[2].Value = 300 << 20; return s }},
 		{"historical commitment exceeded ceiling", "held", func(_ *Scope, s []Series) []Series { s[1].Values[2].Value = 300 << 20; return s }},
 		{"healthy", "observed", func(_ *Scope, s []Series) []Series { return s }},
-		{"pressure", "proposal", func(_ *Scope, s []Series) []Series {
-			s[0] = series("heap_used", 232<<20, "")
-			s[1] = series("heap_committed", 240<<20, "")
-			s[2] = series("heap_max", 240<<20, "")
-			s[5] = series("gc_fraction", 0.08, "")
-			s[6] = series("container_used", 245<<20, "")
-			s[8] = series("container_working_set", 241<<20, "")
-			return s
-		}},
+		{"pressure", "proposal", func(_ *Scope, _ []Series) []Series { return pressuredJVM() }},
 		{"missing limit", "held", func(_ *Scope, s []Series) []Series { return s[:7] }},
 		{"direct memory", "pressure", func(_ *Scope, s []Series) []Series { s[4] = series("direct_used", 118<<20, ""); return s }},
 		{"reclaimable file cache", "observed", func(_ *Scope, s []Series) []Series { s[6] = series("container_used", 250<<20, ""); return s }},
@@ -262,7 +265,7 @@ func TestJVM(t *testing.T) {
 			scope := target()
 			input := tc.change(&scope, jvm())
 			f := Analyze(scope, input)[0]
-			if f.State != tc.state {
+			if f.State != tc.state || (f.TrialConfidence != nil) != (tc.state == "proposal") {
 				t.Fatalf("%s: %s %v", f.State, f.Summary, f.Missing)
 			}
 			if tc.name == "nonheap only" || tc.name == "direct only" {
@@ -752,5 +755,62 @@ func TestGPUBackoffFollowsCurrentContainerStatus(t *testing.T) {
 	f = Analyze(target(), append(gpu(), marker, backoff))[0]
 	if f.State != "proposal" {
 		t.Fatal(f)
+	}
+}
+
+func TestTrialConfidenceUsesLeastCoveredRequiredStream(t *testing.T) {
+	for _, tc := range []struct {
+		name, signal, device string
+		input                func() []Series
+	}{
+		{"NVIDIA historical demand", "representative_peak", "", gpu},
+		{"NVIDIA one-device trial", "single_device_capacity", "", t4Canary},
+		{"NVIDIA unused sibling memory", "framebuffer_used", "GPU-b", gpu},
+		{"JVM pressure", "gc_fraction", "", pressuredJVM},
+		{"JVM container pressure", "container_working_set", "", pressuredJVM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := tc.input()
+			if tc.signal == "gc_fraction" {
+				// A current JVM marker describes presence. Its duration is irrelevant.
+				marker := series("jvm_expected", 1, "")
+				marker.Values = marker.Values[len(marker.Values)-1:]
+				input = append(input, marker)
+			}
+			full := Analyze(target(), input)[0]
+			wantTie := "allocation"
+			if full.Resource == "jvm" {
+				wantTie = "heap_max"
+			}
+			if full.TrialConfidence == nil || full.TrialConfidence.Score != 95 || full.TrialConfidence.Coverage != 1 || full.TrialConfidence.LimitingSignal != wantTie {
+				t.Fatalf("complete trial: %+v", full.TrialConfidence)
+			}
+			for i := range input {
+				stream := &input[i]
+				if stream.Signal == tc.signal && stream.Device == tc.device {
+					stream.Values = stream.Values[1:]
+				}
+			}
+			trial := Analyze(target(), input)[0].TrialConfidence
+			if trial == nil || trial.Score != 88 || trial.Coverage != 14.0/15 || trial.LimitingSignal != tc.signal || trial.LimitingDevice != tc.device {
+				t.Fatalf("14-minute trial: %+v", trial)
+			}
+			slices.Reverse(input)
+			reverse := AnalyzeWithSampleTimes(target(), input)[0].TrialConfidence
+			if reverse == nil || *reverse != *trial {
+				t.Fatalf("reader/order changed confidence: %+v to %+v", trial, reverse)
+			}
+		})
+	}
+}
+
+func TestTrialConfidenceRejectsInterruptedStream(t *testing.T) {
+	input := gpu()
+	// Removing one interior point still leaves matching start and end times.
+	// The two-minute interval exceeds the continuity limit.
+	input[9].Values = slices.Delete(input[9].Values, 7, 8)
+	f := Analyze(target(), input)[0]
+	if f.State != "held" || f.TrialConfidence != nil || !slices.Contains(f.Missing, "recent 15-minute coverage for single_device_capacity") {
+		t.Fatalf("interrupted trial evidence: %+v", f.TrialConfidence)
 	}
 }
