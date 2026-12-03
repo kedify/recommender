@@ -1,6 +1,6 @@
 module github.com/kedify/recommender
 
-go 1.27.3
+go 1.27.4
 
 require k8s.io/apimachinery v0.36.4
 
