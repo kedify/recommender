@@ -25,9 +25,11 @@ type DriverConfig struct {
 	Issue   string         `json:"issue,omitempty"`
 }
 type DriverSignal struct {
-	Type   string `json:"type"`
-	Kind   string `json:"kind"`
-	Target int64  `json:"target"`
+	HTTPMetric      string `json:"httpMetric,omitempty"`
+	RequestMilliCPU int64  `json:"requestMilliCPU,omitempty"`
+	Type            string `json:"type"`
+	Kind            string `json:"kind"`
+	Target          int64  `json:"target"`
 }
 type DriverPeriod struct {
 	From      int64 `json:"from"`
@@ -62,7 +64,7 @@ func observeDrivers(so object, h controller) (*DriverConfig, int, []*int64) {
 	for _, t := range ts {
 		if !slices.Contains(types, t.Type) {
 			types = append(types, t.Type)
-		} else if t.Type != "redis" && t.Type != "metrics-api" {
+		} else if !knownExternalScaler(t.Type) {
 			return invalid("Repeated scaler types cannot be mapped independently.")
 		}
 	}
@@ -178,10 +180,13 @@ func bindDriver(so object, i int, t trigger, m metric) (driverBinding, bool) {
 			return b, false
 		}
 		target := metricMilli(x.Target.AverageValue)
-		if target <= 0 || !matchesExternalSettings(i, t, x.Metric.Name, target) {
+		if target <= 0 || !matchesExternalSettings(so, i, t, x.Metric.Name, target) {
 			return b, false
 		}
 		b.signal = DriverSignal{Type: t.Type, Kind: externalAverage, Target: target}
+		if t.Type == "kedify-http" || t.Type == "kedify-envoy-http" {
+			b.signal.HTTPMetric = t.Metadata["scalingMetric"]
+		}
 		b.descriptor = fmt.Sprintf("external metric %s(&LabelSelector{MatchLabels:map[string]string{scaledobject.keda.sh/name: %s,},MatchExpressions:[]LabelSelectorRequirement{},})", x.Metric.Name, so.Metadata.Name)
 		return b, true
 	}
@@ -200,32 +205,6 @@ func bindDriver(so object, i int, t trigger, m metric) (driverBinding, bool) {
 		b.descriptor = t.Type + " container resource utilization (percentage of request)"
 	}
 	return b, true
-}
-
-// These two generators expose both the source identifier and scaling target on
-// the owner. Check them as well as KEDA's indexed metric and reported names.
-func matchesExternalSettings(index int, t trigger, name string, target int64) bool {
-	var key, metric string
-	switch t.Type {
-	case "redis":
-		key = t.Metadata["listName"]
-		n, err := setting(t.Metadata, "listLength", 5)
-		if err != nil || n < 1 || int64(n) > maxExactMetric/1000 || int64(n)*1000 != target {
-			return false
-		}
-		metric = "redis-"
-	case "metrics-api":
-		key = t.Metadata["valueLocation"]
-		if metricMilli(t.Metadata["targetValue"]) != target {
-			return false
-		}
-		metric = "metric-api-"
-	default:
-		prefix := fmt.Sprintf("s%d-%s", index, t.Type)
-		return name == prefix || strings.HasPrefix(name, prefix+"-")
-	}
-	normalized := strings.NewReplacer("/", "-", ".", "-", ":", "-", "%", "-", "(", "-", ")", "-").Replace(key)
-	return key != "" && name == fmt.Sprintf("s%d-%s%s", index, metric, normalized)
 }
 
 func (b driverBinding) reading(row metric, owner string) (int64, bool) {
