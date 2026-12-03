@@ -5,6 +5,7 @@ import (
 	"math"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -19,11 +20,12 @@ const (
 // External target and readings use Kubernetes milli-units per replica.
 // CPU target and readings are whole percentages of the effective CPU request.
 type CeilingMetric struct {
-	Kind            string `json:"kind"`
-	Name            string `json:"name"`
-	Target          int64  `json:"target"`
-	Container       string `json:"container,omitempty"`
-	RequestMilliCPU int64  `json:"requestMilliCPU,omitempty"`
+	PartitionBounded bool   `json:"partitionBounded,omitempty"`
+	Kind             string `json:"kind"`
+	Name             string `json:"name"`
+	Target           int64  `json:"target"`
+	Container        string `json:"container,omitempty"`
+	RequestMilliCPU  int64  `json:"requestMilliCPU,omitempty"`
 }
 
 // The wire gauge must round-trip the opaque resource version exactly. Never
@@ -96,7 +98,7 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 		return nil
 	}
 	t, m := so.Spec.Triggers[0], h.Spec.Metrics[0]
-	if t.UseCachedMetrics || t.Type == "kedify-predictive" {
+	if t.UseCachedMetrics || t.Type == "kedify-predictive" || !partitionCapacityKnown(t) {
 		return nil
 	}
 	if m.Type == "External" && t.Type != "" && t.Type != "cpu" && t.Type != "memory" && (t.MetricType == "" || t.MetricType == "AverageValue") {
@@ -111,7 +113,7 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 					return nil
 				}
 			}
-			return &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target}
+			return &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target, PartitionBounded: t.Type == "kafka" || t.Type == "kedify-kafka"}
 		}
 		return nil
 	}
@@ -219,8 +221,22 @@ func applyCeiling(r *Result, limited []Sample) {
 		applyPairCeiling(r, window)
 		return
 	}
+	if c.TriggerCount > 2 {
+		r.Next = "Numeric ceilings support one or two uncached triggers. Review the HPA selection and all competing targets."
+		return
+	}
+	// Older single-trigger observations supplied the generated name but could
+	// not distinguish a forecast or attest Kafka partition capacity.
+	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-predicted-") {
+		r.Next = "A forecast alone cannot establish measured workload demand."
+		return
+	}
+	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-kafka-") && !m.PartitionBounded {
+		r.Next = "Verify Kafka partition capacity with a current observation before raising the ceiling."
+		return
+	}
 	if c.TriggerCount != 1 || m == nil {
-		r.Next = "Verify the generated per-replica target or CPU requests. A lone forecast, a fallback or a scaling formula needs independent demand evidence."
+		r.Next = "Verify the uncached per-replica target, Kafka partition capacity or CPU requests. A lone forecast, a fallback or a scaling formula needs independent demand evidence."
 		return
 	}
 	var candidate int

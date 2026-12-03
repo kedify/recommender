@@ -1,6 +1,8 @@
 package scaling
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -67,7 +69,11 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		{"candidate changed", 0},
 		{"CPU quiet", 4},
 		{"CPU drives", 3},
-		{"CPU above target while external leads", 3},
+		{"CPU above target while external leads", 4},
+		{"CPU above and external over budget", 0},
+		{"CPU and external alternate between counts", 0},
+		{"forecast with CPU inside tolerance", 0},
+		{"idle trigger takes over", 4},
 		{"unknown CPU denominator", 0},
 		{"three triggers", 0},
 		{"two CPU inputs", 0},
@@ -87,7 +93,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 			if tc.name == "two CPU inputs" {
 				c.Driver.Signals[0] = c.Driver.Signals[1]
 			}
-			if tc.name == "over budget" {
+			if tc.name == "over budget" || tc.name == "CPU above and external over budget" {
 				c.MaxSafeReplicas = 3
 			}
 			if tc.name == "three triggers" {
@@ -119,7 +125,21 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 					w = int64(i % 2)
 				case "CPU quiet":
 					w = 45
-				case "CPU above target while external leads":
+				case "forecast with CPU inside tolerance":
+					v = 12200 + int64(i%2)*300
+					w = 51 + int64(i%2)
+				case "CPU and external alternate between counts":
+					w = 61 + int64(i%2)
+					if i%2 == 1 {
+						v = 0
+						s.DriverSelection = 2
+					}
+				case "idle trigger takes over":
+					if i >= 6 {
+						v, w = 0, v
+						s.DriverSelection = 2
+					}
+				case "CPU above target while external leads", "CPU above and external over budget":
 					w = 60
 				case "CPU drives", "unknown CPU denominator", "two CPU inputs":
 					s.DriverSelection = 2
@@ -183,7 +203,7 @@ func TestPairEvidenceAmbiguity(t *testing.T) {
 		reading  int64
 		want     bool
 	}{{"", 0, false},
-		{"", 1000, true},
+		{"", 1000, true}, {"0.0", 1000, true},
 		{"3.001", 1501, false},
 		{"3.001", 1502, true},
 		{"invalid", 1501, false}} {
@@ -201,6 +221,9 @@ func TestPairEvidenceAmbiguity(t *testing.T) {
 	}
 	w = 4
 	s.DriverSelection = 2
+	if _, ok := pairReplicas(c, s); ok {
+		t.Fatal("second metric straddles the leading band")
+	}
 	// The second trigger also straddles a boundary until an exact higher band is configured.
 	c.Driver.Signals[1].Target = 1000
 	w = 2000
@@ -229,7 +252,51 @@ func TestPairCollectionRequiresVerifiedDenominators(t *testing.T) {
 	}
 	so.Spec.Triggers[0].Type = "kedify-kafka"
 	so.Spec.Triggers[0].Metadata = map[string]string{"allowIdleConsumers": "true"}
+	if !pairProof(so, h, snap) {
+		t.Fatal("idle-consumer competitor must not veto a named measured winner")
+	}
+	snap.Sample.DriverSelection = 1
 	if pairProof(so, h, snap) {
 		t.Fatal("unknown partition headroom")
+	}
+}
+
+func TestObserveAttestsBothExistingHPAReadings(t *testing.T) {
+	so, h := driverPair(t)
+	now := time.Unix(1000, 0)
+	so.Metadata.Namespace = "insights-step2"
+	so.Metadata.UID = "owner"
+	so.Metadata.Annotations = map[string]string{"insights.kedify.io/max-safe-replicas": "4"}
+	so.Spec.ScaleTargetRef = ref{Name: "worker"}
+	so.Spec.MaxReplicaCount = pointer(2)
+	so.Status.HpaName = "keda-hpa-worker"
+	so.Status.Conditions = []condition{{Type: "Ready", Status: "True"}, {Type: "Active", Status: "True"}, {Type: "Paused", Status: "False"}, {Type: "Fallback", Status: "False"}}
+	h.Metadata = meta{Name: so.Status.HpaName, UID: "hpa", OwnerReferences: []ownerRef{{APIVersion: "keda.sh/v1alpha1", Kind: "ScaledObject", Name: "worker", UID: "owner", Controller: true}}, Labels: map[string]string{"app.kubernetes.io/managed-by": "keda-operator", "app.kubernetes.io/version": "v2.21.0-3"}}
+	h.Spec.ScaleTargetRef = ref{APIVersion: "apps/v1", Kind: "Deployment", Name: "worker"}
+	h.Spec.MaxReplicas = pointer(2)
+	h.Status.Conditions = append(h.Status.Conditions, condition{Type: "ScalingLimited", Status: "True", Reason: "TooManyReplicas"})
+	for i := range h.Status.Conditions {
+		h.Status.Conditions[i].LastTransitionTime = &now
+	}
+	for _, budget := range []bool{true, false} {
+		if !budget {
+			delete(so.Metadata.Annotations, "insights.kedify.io/max-safe-replicas")
+		}
+		snap := Snapshot{Config: Config{Namespace: so.Metadata.Namespace, Owner: "worker", OwnerUID: "owner", Target: "worker", OperatorUID: "op", TriggerCount: 2, Driver: &DriverConfig{}}}
+		reads := 0
+		read := func(_ context.Context, resource string, out any) error {
+			reads++
+			if !strings.HasSuffix(resource, "/deployments/worker") {
+				t.Fatalf("unexpected read %s", resource)
+			}
+			return json.Unmarshal([]byte(`{"metadata":{"uid":"target","generation":1,"resourceVersion":"123","annotations":{"deployment.kubernetes.io/revision":"1"}},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"worker"}},"template":{"spec":{"containers":[{"name":"worker","resources":{"requests":{"cpu":"100m"}}}]}}},"status":{"observedGeneration":1,"replicas":2,"updatedReplicas":2,"readyReplicas":2}}`), out)
+		}
+		issue := observe(t.Context(), read, &snap, so, []object{so}, []controller{h}, nil, func() time.Time { return now })
+		if issue != "" || reads != 1 || snap.Config.CeilingMetric != nil || snap.Sample.DriverSelection != 2 || len(snap.Sample.DriverReadings) != 2 {
+			t.Fatal(issue, reads, snap)
+		}
+		if budget != (snap.Sample.CeilingTargetVersion == 123 && snap.Sample.CeilingLimitedSince == now.UnixMilli() && snap.Config.Driver.Signals[1].RequestMilliCPU == 100) {
+			t.Fatal(budget, snap)
+		}
 	}
 }

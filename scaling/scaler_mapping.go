@@ -3,6 +3,7 @@ package scaling
 import (
 	"crypto/md5" // #nosec G501 -- KEDA fixes the HTTPScaledObject name suffix to this checksum.
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -13,6 +14,17 @@ func knownExternalScaler(kind string) bool {
 		return true
 	}
 	return false
+}
+
+// Effective Kafka lag normally includes the partition ceiling. When idle
+// consumers are allowed the existing reads cannot establish that headroom.
+func partitionCapacityKnown(t trigger) bool {
+	if t.Type != "kafka" && t.Type != "kedify-kafka" {
+		return true
+	}
+	raw := t.Metadata["allowIdleConsumers"]
+	allowIdle, err := strconv.ParseBool(raw)
+	return raw == "" || (err == nil && !allowIdle)
 }
 
 var kedaMetricReplacer = strings.NewReplacer("/", "-", ".", "-", ":", "-", "%", "-", "(", "-", ")", "-")
