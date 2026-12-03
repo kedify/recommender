@@ -95,7 +95,7 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 }
 
 func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
-	for _, mode := range []string{"numeric", "legacy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
+	for _, mode := range []string{"numeric", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
 		t.Run(mode, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
@@ -105,8 +105,15 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 			if mode == "cpu numeric" || mode == "cpu larger" {
 				c.CeilingMetric = &CeilingMetric{Kind: cpuUtilization, Name: "cpu", Target: 50, RequestMilliCPU: 100}
 			}
+			if mode == "explicit HTTP mode" {
+				c.CeilingMetric.Name = "a-different-generated-name"
+				c.CeilingMetric.HTTPMetric = "requestRate"
+			}
 			if mode == "legacy http" {
-				c.CeilingMetric.Name = "s0-http-lab_002Fworker"
+				c.CeilingMetric.Name = "s0-http-insights-step2-http-traffic_002Finsights-step2-http-rate"
+			}
+			if mode == "legacy envoy http" {
+				c.CeilingMetric.Name = "s0-http-insights-step2-http-traffic_002Finsights-step2-envoy-rate"
 			}
 			if mode == "legacy forecast" {
 				c.CeilingMetric.Name = "s0-predicted-old"
@@ -216,5 +223,27 @@ func TestCeilingPressureTransitionsAndVersion(t *testing.T) {
 	id.Selector.MatchLabels = map[string]string{"scaledobject.keda.sh/name": "worker"}
 	if !id.matchesOwner("worker") {
 		t.Fatal("exact external metric with mixed case and underscores")
+	}
+}
+
+func TestSingleHTTPModeComesFromMatchedSettings(t *testing.T) {
+	for _, tc := range []struct{ kind, mode string }{{"kedify-http", "requestRate"}, {"kedify-envoy-http", "concurrency"}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			so, h := driverPair(t)
+			so.Metadata.Namespace = "lab"
+			so.Spec.Triggers = []trigger{{Type: tc.kind, Metadata: map[string]string{"scalingMetric": tc.mode, "targetValue": "10"}}}
+			h.Spec.Metrics = h.Spec.Metrics[1:]
+			ext := h.Spec.Metrics[0].External
+			ext.Metric.Name = "s0-http-lab_002Fworker"
+			so.Status.ExternalMetricNames = []string{ext.Metric.Name}
+			if m := ceilingMetric(so, h, deployment{}); m == nil || m.HTTPMetric != tc.mode {
+				t.Fatal(m)
+			}
+			ext.Metric.Name = "unexpected-name"
+			so.Status.ExternalMetricNames[0] = ext.Metric.Name
+			if m := ceilingMetric(so, h, deployment{}); m != nil {
+				t.Fatalf("unrecognized HTTP name: %+v", m)
+			}
+		})
 	}
 }

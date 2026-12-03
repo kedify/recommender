@@ -130,6 +130,16 @@ func TestDriverHistoryAndWire(t *testing.T) {
 	}
 	good := histories[0]
 	good.Samples = good.Samples[:3]
+	for _, kind := range []string{"kedify-http", "kedify-envoy-http"} {
+		config := *good.Config.Driver
+		config.Signals = slices.Clone(config.Signals)
+		config.Signals[0].Type = kind
+		http := good
+		http.Config.Driver = &config
+		if next := driverFinding(http, "").Next; !strings.Contains(next, "can combine request rate and concurrency") {
+			t.Fatal(next)
+		}
+	}
 	r := driverFinding(good, "")
 	if r.Latest.DriverSelection != 2 || !strings.Contains(r.Next, "cpu 68% / 50%") || r.Field != "" {
 		t.Fatal(r)

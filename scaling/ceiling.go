@@ -20,6 +20,7 @@ const (
 // External target and readings use Kubernetes milli-units per replica.
 // CPU target and readings are whole percentages of the effective CPU request.
 type CeilingMetric struct {
+	HTTPMetric       string `json:"httpMetric,omitempty"`
 	PartitionBounded bool   `json:"partitionBounded,omitempty"`
 	Kind             string `json:"kind"`
 	Name             string `json:"name"`
@@ -113,7 +114,11 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 					return nil
 				}
 			}
-			return &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target, PartitionBounded: t.Type == "kafka" || t.Type == "kedify-kafka"}
+			metric := &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target, PartitionBounded: isKafkaScaler(t.Type)}
+			if isHTTPScaler(t.Type) {
+				metric.HTTPMetric = t.Metadata["scalingMetric"]
+			}
+			return metric
 		}
 		return nil
 	}
@@ -227,7 +232,7 @@ func applyCeiling(r *Result, limited []Sample) {
 	}
 	// Older single-trigger observations supplied the generated name but could
 	// not distinguish a forecast or attest Kafka partition capacity.
-	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-http-") {
+	if m != nil && (m.HTTPMetric != "" || strings.HasPrefix(m.Name, "s0-http-")) {
 		r.Next = "The HTTP HPA reading can combine request rate and concurrency. Check a separately measured demand signal before raising the ceiling."
 		return
 	}
