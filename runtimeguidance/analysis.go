@@ -138,6 +138,10 @@ func Analyze(scope Scope, input []Series) []Finding {
 	seen := map[[3]string]bool{}
 	jvmMarkerTimes := map[string]int64{}
 	ambiguousJVMStatus := map[string]bool{}
+	// Only a single current JVM can authorize a settings change. Keep references
+	// to its validated gauges to check exact-time contradictions before sizing.
+	jvmMemory := map[string][]analysis.Sample{}
+	jvmMemoryStart := scope.At - Window.Milliseconds()
 	for _, s := range input {
 		def, ok := fields[s.Signal]
 		start, owned := scope.CurrentPods[s.PodUID]
@@ -205,6 +209,13 @@ func Analyze(scope Scope, input []Series) []Finding {
 			allocated = allocated || r.Coverage > 0
 			hours += integral / float64(time.Hour.Milliseconds())
 		}
+		if len(scope.CurrentPods) == 1 && s.Device == "" {
+			switch s.Signal {
+			case "heap_used", "heap_committed", "container_working_set", "container_used":
+				jvmMemory[s.Signal] = s.Values
+				jvmMemoryStart = max(jvmMemoryStart, start)
+			}
+		}
 		if nativeStatus && s.Signal == "jvm_expected" && r.Last == 1 {
 			jvmMarkerTimes[s.PodUID] = r.LastAt
 		}
@@ -233,6 +244,10 @@ func Analyze(scope Scope, input []Series) []Finding {
 		if !scope.Complete {
 			f.Missing = append(f.Missing, "fresh, complete revision inventory")
 		}
+		if group == "jvm" && (exceedsAtSameTime(jvmMemory["heap_used"], jvmMemory["heap_committed"], jvmMemoryStart, scope.At) ||
+			exceedsAtSameTime(jvmMemory["container_working_set"], jvmMemory["container_used"], jvmMemoryStart, scope.At)) {
+			f.Missing = append(f.Missing, "consistent heap and container memory measurements")
+		}
 		if group == "jvm" && len(scope.CurrentPods) != 1 {
 			f.Missing = append(f.Missing, "one current worker for a numeric change")
 		}
@@ -258,6 +273,25 @@ func Analyze(scope Scope, input []Series) []Finding {
 		out = append(out, f)
 	}
 	return out
+}
+
+// Compare samples from the same scrape without interpolating gauges between scrapes.
+func exceedsAtSameTime(part, total []analysis.Sample, start, end int64) bool {
+	for len(part) > 0 && len(total) > 0 {
+		p, t := part[0], total[0]
+		switch {
+		case p.Timestamp < t.Timestamp:
+			part = part[1:]
+		case p.Timestamp > t.Timestamp:
+			total = total[1:]
+		default:
+			if p.Timestamp >= start && p.Timestamp <= end && p.Value > t.Value {
+				return true
+			}
+			part, total = part[1:], total[1:]
+		}
+	}
+	return false
 }
 
 func summarize(at, start int64, s Series, d definition) (Reading, float64, bool) {

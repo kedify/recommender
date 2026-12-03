@@ -40,11 +40,19 @@ func evaluateJVM(f *Finding, specLimit float64) {
 		}
 	}
 	f.Summary = "Hold JVM changes until runtime and container measurements cover steady state"
+	var backoffPods, restarts int
 	for _, r := range f.Readings {
 		if r.Signal == "jvm_restart_backoff" {
-			f.Summary = fmt.Sprintf("Kubernetes is backing off JVM container restarts (%g total). The JVM cause is unknown", r.Last)
-			return
+			backoffPods++
+			restarts = int(r.Last)
 		}
+	}
+	if backoffPods > 0 {
+		f.Summary = fmt.Sprintf("Kubernetes is backing off JVM container restarts on %d Pods. The JVM cause is unknown", backoffPods)
+		if backoffPods == 1 {
+			f.Summary = fmt.Sprintf("Kubernetes is backing off JVM container restarts on one Pod (restart count %d). The JVM cause is unknown", restarts)
+		}
+		return
 	}
 	invalidMemory := (used.Samples > 0 && committed.Samples > 0 && (used.Last > committed.Last || used.Max > committed.Max)) ||
 		(ceiling.Samples > 0 && committed.Max > ceiling.Min) || (limit.Samples > 0 && resident.Max > limit.Max) ||

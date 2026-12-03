@@ -272,6 +272,29 @@ func TestJVM(t *testing.T) {
 	}
 }
 
+func TestJVMAlignedMemoryContradictions(t *testing.T) {
+	for _, tc := range []struct {
+		index int
+		dip   float64
+	}{
+		{1, 220 << 20}, // Heap used exceeds commitment during a single scrape.
+		{6, 235 << 20}, // Working set exceeds container usage during a single scrape.
+	} {
+		s := jvm()
+		s[0] = series("heap_used", 232<<20, "")
+		s[1] = series("heap_committed", 240<<20, "")
+		s[2] = series("heap_max", 240<<20, "")
+		s[5] = series("gc_fraction", 0.08, "")
+		s[6] = series("container_used", 245<<20, "")
+		s[8] = series("container_working_set", 241<<20, "")
+		s[tc.index].Values[3].Value = tc.dip
+		f := Analyze(target(), s)[0]
+		if f.State != "held" || f.Proposed != 0 {
+			t.Fatalf("contradictory %s: %s (%g)", s[tc.index].Signal, f.State, f.Proposed)
+		}
+	}
+}
+
 func TestResourceHoursIndependentOfDeviceFeed(t *testing.T) {
 	input := gpu()
 	input[1].Values[0].Value = math.NaN()
@@ -421,5 +444,31 @@ func TestJVMRestartBackoff(t *testing.T) {
 				t.Fatalf("want backoff %v: got %s, %+v", tc.want, f.Summary, f.Readings)
 			}
 		})
+	}
+}
+
+func TestJVMBackoffCountsBelongToIndividualPods(t *testing.T) {
+	scope := target()
+	scope.CurrentPods = map[string]int64{"p": 0, "q": 0}
+	var input []Series
+	for pod, count := range map[string]float64{"p": 3, "q": 9} {
+		marker := series("jvm_expected", 1, "")
+		marker.PodUID = pod
+		backoff := series("jvm_restart_backoff", count, "")
+		backoff.PodUID = pod
+		input = append(input, marker, backoff)
+	}
+	f := Analyze(scope, input)[0]
+	if f.State != "held" || f.Proposed != 0 || !strings.Contains(f.Summary, "on 2 Pods") {
+		t.Fatal(f)
+	}
+	counts := map[string]float64{}
+	for _, r := range f.Readings {
+		if r.Signal == "jvm_restart_backoff" {
+			counts[r.PodUID] = r.Last
+		}
+	}
+	if len(counts) != 2 || counts["p"] != 3 || counts["q"] != 9 {
+		t.Fatal(counts)
 	}
 }
