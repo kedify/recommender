@@ -814,3 +814,46 @@ func TestTrialConfidenceRejectsInterruptedStream(t *testing.T) {
 		t.Fatalf("interrupted trial evidence: %+v", f.TrialConfidence)
 	}
 }
+
+func TestClippedActiveToIdleDeviceHoldsTrial(t *testing.T) {
+	for _, signal := range []string{"utilization", "framebuffer_used"} {
+		input := gpu()
+		cutoff := at - Window.Milliseconds()
+		for i := range input {
+			stream := &input[i]
+			if stream.Signal != signal || stream.Device != "GPU-b" {
+				continue
+			}
+			stream.Values = []analysis.Sample{{Timestamp: cutoff - 1000, Value: 1}}
+			for offset := int64(60_000); offset <= 810_000; offset += 75_000 {
+				stream.Values = append(stream.Values, analysis.Sample{Timestamp: cutoff + offset})
+			}
+		}
+		f := Analyze(target(), input)[0]
+		if f.State != "held" || f.TrialConfidence != nil || !strings.Contains(f.Summary, "idle") {
+			t.Errorf("%s crossed from active before the window to zero after the boundary: %s (%v)", signal, f.State, f.Missing)
+		}
+	}
+}
+
+func TestLookbackOnlyStreamsAreNotCurrentEvidence(t *testing.T) {
+	for _, fence := range []int64{0, at - 30_000} {
+		scope := target()
+		scope.EvidenceStart = fence
+		first := max(at-Window.Milliseconds(), fence)
+		stale := append(gpu(), jvm()...)
+		stale = append(stale, series("jvm_expected", 1, ""), series("jvm_restart_backoff", 2, ""))
+		for i := range stale {
+			stale[i].Values = []analysis.Sample{{Timestamp: first - 1000, Value: stale[i].Values[0].Value}}
+		}
+		if findings := Analyze(scope, stale); len(findings) != 0 {
+			t.Errorf("before %d: generated %d empty runtime findings", first, len(findings))
+		}
+		fresh := gpu()
+		findings := Analyze(scope, append(stale, fresh...))
+		if len(findings) != 1 || findings[0].Resource != "gpu" || len(findings[0].Readings) != len(fresh) ||
+			slices.Contains(findings[0].Missing, "one valid container-level GPU allocation per Pod") {
+			t.Errorf("lookback-only siblings displaced current streams at %d", first)
+		}
+	}
+}

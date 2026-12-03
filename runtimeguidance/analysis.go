@@ -17,11 +17,12 @@ import (
 const DedicatedGPUInventory = "dedicated-v1"
 
 const (
-	Metric      = "kedify_insights_runtime_sample"
-	Version     = "runtime-guidance/v3"
-	Window      = 15 * time.Minute
-	maxGap      = 90 * time.Second
-	QueryWindow = Window + maxGap
+	Metric           = "kedify_insights_runtime_sample"
+	Version          = "runtime-guidance/v3"
+	Window           = 15 * time.Minute
+	maxGap           = 90 * time.Second
+	QueryWindow      = Window + maxGap
+	maxSeriesSamples = 2048
 )
 
 // Scope describes current Kubernetes inventory in one cluster. A Pod running
@@ -58,23 +59,25 @@ type UtilizationDistribution struct {
 }
 
 type Reading struct {
-	Gap         bool                     `json:"interrupted,omitempty"`
-	Utilization *UtilizationDistribution `json:"utilization,omitempty"`
-	Buckets     [15]*float64             `json:"buckets"` // Per-minute maxima, oldest first; nil for a gap.
-	Signal      string                   `json:"signal"`
-	Source      string                   `json:"source"`
-	Origin      string                   `json:"origin"`
-	PodUID      string                   `json:"podUID"`
-	Device      string                   `json:"device,omitempty"`
-	Profile     string                   `json:"profile,omitempty"`
-	Unit        string                   `json:"unit"`
-	Min         float64                  `json:"min"`
-	Max         float64                  `json:"max"`
-	Last        float64                  `json:"last"`
-	FirstAt     int64                    `json:"firstAt"`
-	LastAt      int64                    `json:"lastAt"`
-	Coverage    float64                  `json:"coverage"`
-	Samples     int                      `json:"samples"`
+	// A clipped interval from a nonzero device reading to zero cannot establish idleness.
+	NonzeroBeforeWindow bool                     `json:"nonzeroBeforeWindow,omitempty"`
+	Gap                 bool                     `json:"interrupted,omitempty"`
+	Utilization         *UtilizationDistribution `json:"utilization,omitempty"`
+	Buckets             [15]*float64             `json:"buckets"` // Per-minute maxima, oldest first; nil for a gap.
+	Signal              string                   `json:"signal"`
+	Source              string                   `json:"source"`
+	Origin              string                   `json:"origin"`
+	PodUID              string                   `json:"podUID"`
+	Device              string                   `json:"device,omitempty"`
+	Profile             string                   `json:"profile,omitempty"`
+	Unit                string                   `json:"unit"`
+	Min                 float64                  `json:"min"`
+	Max                 float64                  `json:"max"`
+	Last                float64                  `json:"last"`
+	FirstAt             int64                    `json:"firstAt"`
+	LastAt              int64                    `json:"lastAt"`
+	Coverage            float64                  `json:"coverage"`
+	Samples             int                      `json:"samples"`
 	// SampleTimes is populated on request for evidence accounting, in milliseconds.
 	SampleTimes []int64 `json:"-"`
 	// GPUInventory records the native allocation check that qualified a count trial.
@@ -145,6 +148,22 @@ func Supports(signal, source string) bool {
 	return ok && (source == d.source || (source == amdDeviceMetrics && d.source == "dcgm"))
 }
 
+// LatestWindowSample returns the last ordered source sample inside this container
+// lifetime, recovery fence and evaluation window. Earlier points may only help
+// clip a continuous interval for a stream that also has current evidence.
+func (scope Scope) LatestWindowSample(values []analysis.Sample, containerStart int64) (analysis.Sample, bool) {
+	cutoff := max(containerStart, scope.EvidenceStart, scope.At-Window.Milliseconds())
+	if len(values) <= maxSeriesSamples {
+		for i := len(values) - 1; i >= 0; i-- {
+			p := values[i]
+			if p.Timestamp >= cutoff && p.Timestamp <= scope.At {
+				return p, true
+			}
+		}
+	}
+	return analysis.Sample{}, false
+}
+
 // Analyze returns at most one finding per runtime. Sizing and generic OOM
 // findings run independently. Duplicate series and partial inventories hold.
 func Analyze(scope Scope, input []Series) []Finding {
@@ -196,8 +215,15 @@ func analyze(scope Scope, input []Series, keepTimes bool) []Finding {
 		if nativeStatus && start <= 0 {
 			start = max(int64(1), scope.At-maxGap.Milliseconds())
 		}
+		// Silence cannot introduce a finding, a duplicate or an invalid source.
+		// Over-budget streams still take the conservative rejection path below.
+		if len(s.Values) <= maxSeriesSamples {
+			if _, current := scope.LatestWindowSample(s.Values, start); !current {
+				continue
+			}
+		}
 		if s.Signal == "jvm_restart_backoff" {
-			if !nativeStatus || len(s.Values) == 0 || len(s.Values) > 2048 {
+			if !nativeStatus || len(s.Values) == 0 || len(s.Values) > maxSeriesSamples {
 				continue
 			}
 			// This is the current backoff count, not a series of restart events.
@@ -220,7 +246,7 @@ func analyze(scope Scope, input []Series, keepTimes bool) []Finding {
 			reject(group, s.Signal)
 			continue
 		}
-		if !Supports(s.Signal, s.Source) || start <= 0 || len(s.Values) > 2048 || len(groups[group]) >= 64 {
+		if !Supports(s.Signal, s.Source) || start <= 0 || len(s.Values) > maxSeriesSamples || len(groups[group]) >= 64 {
 			reject(group, s.Signal)
 			continue
 		}
@@ -351,6 +377,10 @@ func summarize(at, start int64, s Series, d definition, keepTimes bool) (Reading
 				span := p.Timestamp - max(cutoff, previous.Timestamp)
 				covered += span
 				integral += previous.Value * float64(span)
+				if previous.Timestamp < cutoff && span > 0 && previous.Value > 0 && p.Value == 0 &&
+					(s.Signal == "utilization" || s.Signal == "framebuffer_used") {
+					r.NonzeroBeforeWindow = true
+				}
 				// Ownership and allocation must be stable across the covered interval.
 				if (s.Signal == "allocation" || s.Signal == "exclusive") && previous.Timestamp < cutoff && span > 0 && previous.Value != p.Value {
 					r.Gap = true

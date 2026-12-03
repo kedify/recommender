@@ -216,7 +216,7 @@ func evaluateGPU(f *Finding, workers int, restarting bool) {
 		f.Missing = append(f.Missing, "one attributed UUID per allocated device")
 	}
 	idle, active := 0, 0
-	residentIdle := false
+	residentIdle, clippedIdle := false, false
 	var profile string
 	var deviceMemory float64
 	for _, device := range devices {
@@ -245,6 +245,7 @@ func evaluateGPU(f *Finding, workers int, restarting bool) {
 			return
 		}
 		if used.Max == 0 && u.Max == 0 {
+			clippedIdle = clippedIdle || used.NonzeroBeforeWindow || u.NonzeroBeforeWindow
 			idle++
 		}
 		if u.Min > 0 && used.Min > 0 {
@@ -276,6 +277,8 @@ func evaluateGPU(f *Finding, workers int, restarting bool) {
 	case restarting:
 		f.Missing = append(f.Missing, "running container lifetime for GPU sizing")
 		f.Summary = "Hold GPU sizing until the container is running again"
+	case clippedIdle:
+		f.Summary = "Hold GPU count; the idle window starts with a transition from active compute or resident framebuffer memory"
 	case idle != 1 || active != 1:
 		f.Summary = "Keep GPU count; the window does not show one unused and one active device"
 	case queue.Max > 0:
