@@ -75,6 +75,9 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		{"forecast with CPU inside tolerance", 0},
 		{"idle trigger takes over", 4},
 		{"unknown CPU denominator", 0},
+		{"stabilized forecast first", -1},
+		{"stabilized forecast second", -1},
+		{"gap between fresh readings", -1},
 		{"three triggers", 0},
 		{"two CPU inputs", 0},
 	} {
@@ -86,6 +89,9 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 				{Type: "kedify-http", Kind: externalAverage, Target: 10000}}}
 			if strings.Contains(tc.name, "forecast") {
 				c.Driver.Signals[0].Type = "kedify-predictive"
+			}
+			if tc.name == "stabilized forecast second" {
+				c.Driver.Signals[0], c.Driver.Signals[1] = c.Driver.Signals[1], c.Driver.Signals[0]
 			}
 			if strings.Contains(tc.name, "CPU") {
 				c.Driver.Signals[1] = DriverSignal{Type: "cpu", Kind: "Utilization", Target: 50, RequestMilliCPU: 100}
@@ -120,6 +126,24 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 					w = 15500 + int64(i%2)*100
 				case "tie", "corroborated forecast":
 					w = v
+				case "stabilized forecast first", "stabilized forecast second":
+					// The five-minute scale-down history can keep the HPA capped after
+					// both current readings have returned inside its tolerance.
+					v, w = 10200+int64(i%2)*200, 10500+int64(i%2)*200
+					s.LimitCurrent = i%8 == 0
+					if s.LimitCurrent {
+						v = 12500
+					}
+					if tc.name == "stabilized forecast second" {
+						v, w = w, v
+						if s.LimitCurrent {
+							s.DriverSelection = 2
+						}
+					}
+				case "gap between fresh readings":
+					if i >= 3 && i <= 5 {
+						continue
+					}
 				case "stale winner":
 					v = 17500
 					w = int64(i % 2)
@@ -180,6 +204,9 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 				if r.Setting != ReplicaCeiling {
 					continue
 				}
+				if tc.want < 0 {
+					t.Fatal("incomplete pressure window produced a ceiling finding", r)
+				}
 				if r.Field != "spec.maxReplicaCount" || r.Next == "" {
 					t.Fatal(r.Field, r.Next)
 				}
@@ -192,7 +219,9 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 				}
 				return
 			}
-			t.Fatal("missing ceiling review")
+			if tc.want >= 0 {
+				t.Fatal("missing ceiling review")
+			}
 		})
 	}
 }
