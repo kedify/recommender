@@ -2,6 +2,7 @@ package runtimeguidance
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -274,24 +275,40 @@ func TestJVM(t *testing.T) {
 
 func TestJVMAlignedMemoryContradictions(t *testing.T) {
 	for _, tc := range []struct {
-		index int
-		dip   float64
+		name, reason string
+		total, part  int
+		dip          float64
+		skew         bool
 	}{
-		{1, 220 << 20}, // Heap used exceeds commitment during a single scrape.
-		{6, 235 << 20}, // Working set exceeds container usage during a single scrape.
+		{"steady pressure", "", 1, 0, 240 << 20, false},
+		{"equal working set", "", 6, 8, 241 << 20, false},
+		{"independent timing with disjoint ranges", "", 1, 0, 234 << 20, true},
+		{"used above committed", "consistent heap and container memory measurements", 1, 0, 220 << 20, false},
+		{"working set above usage", "consistent heap and container memory measurements", 6, 8, 235 << 20, false},
+		{"unpaired low commitment", "time-aligned samples for overlapping memory measurements", 1, 0, 220 << 20, true},
+		{"unpaired low usage", "time-aligned samples for overlapping memory measurements", 6, 8, 235 << 20, true},
 	} {
-		s := jvm()
-		s[0] = series("heap_used", 232<<20, "")
-		s[1] = series("heap_committed", 240<<20, "")
-		s[2] = series("heap_max", 240<<20, "")
-		s[5] = series("gc_fraction", 0.08, "")
-		s[6] = series("container_used", 245<<20, "")
-		s[8] = series("container_working_set", 241<<20, "")
-		s[tc.index].Values[3].Value = tc.dip
-		f := Analyze(target(), s)[0]
-		if f.State != "held" || f.Proposed != 0 {
-			t.Fatalf("contradictory %s: %s (%g)", s[tc.index].Signal, f.State, f.Proposed)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			s := jvm()
+			s[0] = series("heap_used", 232<<20, "")
+			s[1] = series("heap_committed", 240<<20, "")
+			s[2] = series("heap_max", 240<<20, "")
+			s[5] = series("gc_fraction", 0.08, "")
+			s[6] = series("container_used", 245<<20, "")
+			s[8] = series("container_working_set", 241<<20, "")
+			s[tc.total].Values[3].Value = tc.dip
+			if tc.skew {
+				s[tc.part].Values[3].Timestamp++
+			}
+			f := Analyze(target(), s)[0]
+			if tc.reason == "" {
+				if f.State != "proposal" || f.Proposed != 288<<20 {
+					t.Fatalf("valid control: %s (%g), missing %v", f.State, f.Proposed, f.Missing)
+				}
+			} else if f.State != "held" || f.Proposed != 0 || !slices.Contains(f.Missing, tc.reason) {
+				t.Fatalf("expected hold for %q: %s (%g), missing %v", tc.reason, f.State, f.Proposed, f.Missing)
+			}
+		})
 	}
 }
 

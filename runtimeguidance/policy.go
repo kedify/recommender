@@ -8,9 +8,49 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/kedify/recommender/analysis"
 )
 
-func evaluateJVM(f *Finding, specLimit float64) {
+// Compare only the part of each validated series summarized by this reading.
+func readingWindow(r Reading, samples []analysis.Sample) []analysis.Sample {
+	for len(samples) > 0 && samples[0].Timestamp < r.FirstAt {
+		samples = samples[1:]
+	}
+	for len(samples) > 0 && samples[len(samples)-1].Timestamp > r.LastAt {
+		samples = samples[:len(samples)-1]
+	}
+	return samples
+}
+
+// A part cannot exceed its total. Disjoint ranges prove consistency across
+// independent scrape times. With overlapping ranges, a value that could exceed
+// its counterpart needs a matching timestamp before it can support sizing.
+func compareMemory(part, total Reading, gauges map[string][]analysis.Sample) (contradiction, unpaired bool) {
+	if part.Samples == 0 || total.Samples == 0 || part.Max <= total.Min {
+		return false, false
+	}
+	p := readingWindow(part, gauges[part.Signal])
+	t := readingWindow(total, gauges[total.Signal])
+	for len(p) > 0 || len(t) > 0 {
+		switch {
+		case len(t) == 0 || (len(p) > 0 && p[0].Timestamp < t[0].Timestamp):
+			unpaired = unpaired || p[0].Value > total.Min
+			p = p[1:]
+		case len(p) == 0 || t[0].Timestamp < p[0].Timestamp:
+			unpaired = unpaired || t[0].Value < part.Max
+			t = t[1:]
+		default:
+			if p[0].Value > t[0].Value {
+				return true, unpaired
+			}
+			p, t = p[1:], t[1:]
+		}
+	}
+	return false, unpaired
+}
+
+func evaluateJVM(f *Finding, specLimit float64, gauges map[string][]analysis.Sample) {
 	ceiling := require(f, "heap_max", "")
 	limit := require(f, "container_limit", "")
 	limitsVerified := ceiling.Min > 0 && ceiling.Min == ceiling.Max && limit.Min > 0 && limit.Min == limit.Max &&
@@ -54,6 +94,12 @@ func evaluateJVM(f *Finding, specLimit float64) {
 		}
 		return
 	}
+	heapConflict, heapUnpaired := compareMemory(used, committed, gauges)
+	workingConflict, workingUnpaired := compareMemory(working, resident, gauges)
+	if heapConflict || workingConflict {
+		f.Missing = append(f.Missing, "consistent heap and container memory measurements")
+		return
+	}
 	invalidMemory := (used.Samples > 0 && committed.Samples > 0 && (used.Last > committed.Last || used.Max > committed.Max)) ||
 		(ceiling.Samples > 0 && committed.Max > ceiling.Min) || (limit.Samples > 0 && resident.Max > limit.Max) ||
 		(resident.Samples > 0 && working.Max > resident.Max)
@@ -74,6 +120,10 @@ func evaluateJVM(f *Finding, specLimit float64) {
 	// Do not infer native memory by subtracting committed heap from RSS.
 	const heapPressure = 0.85
 	if working.Samples > 0 && working.Min >= 0.9*limit.Last && ceiling.Last+native.Min+direct.Min >= limit.Last && used.Min >= heapPressure*ceiling.Last && gc.Min >= 0.05 {
+		if heapUnpaired || workingUnpaired {
+			f.Missing = append(f.Missing, "time-aligned samples for overlapping memory measurements")
+			return
+		}
 		if limit.Last < 8*(1<<20) {
 			return
 		}
