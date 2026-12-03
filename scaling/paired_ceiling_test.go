@@ -54,6 +54,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		{"queue and idle HTTP", 4},
 		{"uncorroborated forecast", 0},
 		{"corroborated forecast", 4},
+		{"forecast with a quieter sibling in the same band", 0},
 		{"alternating leaders", 4},
 		{"tie", 4},
 		{"over budget", 0},
@@ -109,6 +110,8 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 						v, w = 0, v
 						s.DriverSelection = 2
 					}
+				case "forecast with a quieter sibling in the same band":
+					w = 15500 + int64(i%2)*100
 				case "tie", "corroborated forecast":
 					w = v
 				case "stale winner":

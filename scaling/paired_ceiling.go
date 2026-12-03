@@ -175,6 +175,12 @@ func applyPairCeiling(r *Result, window []Sample) {
 	}
 	var changes [2]ceilingChanges
 	var candidate int
+	var measuredSelected bool
+	// An external metric the HPA selected while capped was outside its
+	// scale-up tolerance. Compare rounded bounds across this same HPA epoch
+	// without assuming a cluster-wide tolerance value.
+	leastSelectedForecast := math.Inf(1)
+	var greatestMeasured float64
 	for i, s := range window {
 		if !stableCeilingSample(c, s, window[0]) || driverIndex(c.Driver, s) == 0 {
 			r.Next = "Verify both fresh HPA readings, a stable Deployment and uninterrupted maximum pressure. Check CPU requests, forecast fallback and Kafka idle-consumer settings."
@@ -192,6 +198,18 @@ func applyPairCeiling(r *Result, window []Sample) {
 			r.Next = "The forecast reached the cap. Wait for measured demand from the other trigger to support the same increase."
 			return
 		}
+		if forecastLeads {
+			forecast := c.Driver.Signals[selected]
+			other := c.Driver.Signals[1-selected]
+			upper := int64(c.Max) * *s.DriverReadings[selected]
+			leastSelectedForecast = min(leastSelectedForecast, float64(upper)/float64(forecast.Target))
+			if other.Kind == externalAverage {
+				lower := int64(c.Max)*(*s.DriverReadings[1-selected]-1) + 1
+				greatestMeasured = max(greatestMeasured, float64(lower)/float64(other.Target))
+			}
+		} else {
+			measuredSelected = true
+		}
 		for j, reading := range s.DriverReadings {
 			required := j == selected || forecastLeads
 			if required && i > 0 && s.At-changes[j].last > MaxGap.Milliseconds() {
@@ -201,6 +219,10 @@ func applyPairCeiling(r *Result, window []Sample) {
 			changes[j].observe(s.At, *reading)
 			changes[j].used = changes[j].used || required
 		}
+	}
+	if !measuredSelected && greatestMeasured <= leastSelectedForecast {
+		r.Next = "The forecast led throughout. Wait for the measured trigger to drive scaling or exceed pressure the HPA acted on."
+		return
 	}
 	for _, v := range changes {
 		if v.used && (!v.rose || !v.fell) {
@@ -215,7 +237,7 @@ func applyPairCeiling(r *Result, window []Sample) {
 	r.From = window[0].At
 	r.Points = controllerPoints(window)
 	r.Proposed = pointer(candidate)
-	r.Reason = fmt.Sprintf("At %d ready replicas for five minutes, the larger of the two HPA requests supported a ceiling of %d.", c.Max, candidate)
+	r.Reason = fmt.Sprintf("At %d ready replicas for five minutes, the HPA was limited and the two trigger readings supported a ceiling of %d.", c.Max, candidate)
 	r.Next = fmt.Sprintf("Review spec.maxReplicaCount within the approved ceiling of %d. Recheck demand after the change.", c.MaxSafeReplicas)
 }
 
