@@ -315,6 +315,9 @@ func observeAMD(f *Finding, workers int) {
 		}
 		var devices []string
 		for _, r := range pod.Readings {
+			if r.Signal == "exclusive" && (r.Min != 1 || r.Max != 1 || r.Gap) {
+				pod.Missing = append(pod.Missing, "unambiguous AMD device ownership")
+			}
 			if r.Source == "dcgm" {
 				pod.Missing = append(pod.Missing, "consistent GPU vendor for allocation and telemetry")
 			}

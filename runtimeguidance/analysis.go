@@ -32,6 +32,8 @@ type Scope struct {
 	Complete         bool
 	MemoryLimitBytes float64
 	At               int64
+	// EvidenceStart fences observations preceding a verified rollout or inventory recovery.
+	EvidenceStart int64
 	// Device evidence disagrees with native GPU inventory for this container.
 	GPUAllocationConflict bool
 	// The observed JVM container is between running lifetimes.
@@ -221,7 +223,7 @@ func analyze(scope Scope, input []Series, keepTimes bool) []Finding {
 			continue
 		}
 		seen[key] = true
-		r, integral, ok := summarize(scope.At, start, s, def, keepTimes)
+		r, integral, ok := summarize(scope.At, max(start, scope.EvidenceStart), s, def, keepTimes)
 		if !ok {
 			reject(group, s.Signal)
 			continue
@@ -261,8 +263,11 @@ func analyze(scope Scope, input []Series, keepTimes bool) []Finding {
 			return strings.Compare(a.PodUID+"/"+a.Signal+"/"+a.Device, b.PodUID+"/"+b.Signal+"/"+b.Device)
 		})
 		f := Finding{Resource: group, State: "held", At: scope.At, Readings: rows}
-		if !scope.Complete || (group == "jvm" && scope.JVMRestarting) {
+		if !scope.Complete {
 			f.Missing = append(f.Missing, "fresh, complete revision inventory")
+		}
+		if group == "jvm" && (scope.JVMRestarting || slices.ContainsFunc(rows, func(r Reading) bool { return r.Signal == "jvm_restart_backoff" })) {
+			f.Missing = append(f.Missing, "running JVM container lifetime")
 		}
 		if group == "jvm" && len(scope.CurrentPods) != 1 {
 			f.Missing = append(f.Missing, "one current worker for a numeric change")
@@ -393,7 +398,10 @@ func require(f *Finding, signal, device string) Reading {
 // The memory signal is the effective Pod limit verified by the native adapter.
 func CurrentScope(t analysis.Target, id analysis.CurrentIdentity, inv analysis.Inventory, limit analysis.Signal, at int64) Scope {
 	fresh := func(ts int64) bool { return ts > 0 && ts <= at && at-ts <= maxGap.Milliseconds() }
-	s := Scope{Target: t, CurrentPods: inv.CurrentPods, At: at}
+	s := Scope{Target: t, CurrentPods: inv.CurrentPods, At: at, EvidenceStart: id.UsageStart}
+	if id.RolloutBoundaryVerified || !id.ReleaseStartInferred {
+		s.EvidenceStart = max(s.EvidenceStart, id.ReleaseStartedAt)
+	}
 	s.Complete = id.Available && !id.Ambiguous && id.WorkloadUID == t.WorkloadUID && id.Release == t.Release && fresh(id.Timestamp) && inv.Available && fresh(inv.Timestamp) && inv.Excluded == 0 && inv.Eligible == len(inv.CurrentPods)
 	if limit.Available && !limit.Unset && fresh(limit.Timestamp) {
 		s.MemoryLimitBytes = limit.Value

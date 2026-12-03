@@ -191,6 +191,7 @@ func TestAMDObservations(t *testing.T) {
 		{"unattributed", amd("p", ""), 1, false},
 		{"distinct workers", append(amd("p", "one"), amd("q", "two")...), 2, true},
 		{"shared UUID", append(amd("p", "one"), amd("q", "one")...), 2, false},
+		{"reported nonexclusive assignment", append(amd("p", "one"), series("exclusive", 0, "one")), 1, false},
 		{"unobserved worker", amd("p", "one"), 2, false},
 		{"conflicting duplicate", append(amd("p", "one"), series("utilization", 10, "one")), 1, false},
 	} {
@@ -598,6 +599,9 @@ func TestScopedInventoryHolds(t *testing.T) {
 			if len(f) != 2 || f[0].State != tc.gpuState || f[1].State != tc.jvmState || (f[0].ResourceHours == nil) != tc.gpuConflict {
 				t.Fatalf("scoped holds: %+v", f)
 			}
+			if slices.Contains(f[1].Missing, "fresh, complete revision inventory") || slices.Contains(f[1].Missing, "running JVM container lifetime") != tc.restarting {
+				t.Fatalf("unexpected JVM hold reasons: %v", f[1].Missing)
+			}
 		})
 	}
 	scope := target()
@@ -687,6 +691,34 @@ func TestPartialMismatchRejectsImpossibleGauges(t *testing.T) {
 		input := []Series{series("heap_max", 512<<20, ""), series("container_limit", 256<<20, ""), s}
 		if f := Analyze(target(), input)[0]; f.State != "held" || f.Proposed != 0 {
 			t.Fatal(f)
+		}
+	}
+}
+
+func TestRuntimeEvidenceBoundary(t *testing.T) {
+	previous := target()
+	boundary := at - (5 * time.Minute).Milliseconds()
+	for _, id := range []analysis.CurrentIdentity{
+		{ReleaseStartedAt: boundary, RolloutBoundaryVerified: true, ReleaseStartInferred: true},
+		{UsageStart: boundary},
+	} {
+		id.Available, id.WorkloadUID, id.Release, id.Timestamp = true, previous.Target.WorkloadUID, previous.Target.Release, at
+		inventory := analysis.Inventory{Available: true, Eligible: 1, CurrentPods: previous.CurrentPods, Timestamp: at}
+		scope := CurrentScope(previous.Target, id, inventory, analysis.Signal{}, at)
+		f := Analyze(scope, gpu())[0]
+		if !scope.Complete || f.State != "held" || f.ResourceHours == nil || math.Abs(*f.ResourceHours-2*5.0/60) > 1e-8 {
+			t.Fatalf("allocation crossed verified boundary: %+v", f)
+		}
+		for _, r := range f.Readings {
+			if r.FirstAt < boundary {
+				t.Fatalf("pre-boundary evidence: %+v", r)
+			}
+		}
+		scope.CurrentPods = map[string]int64{"p": 0}
+		for _, f := range Analyze(scope, gpu()) {
+			if f.ResourceHours != nil || f.Proposed > 0 {
+				t.Fatal("boundary substituted for unknown container start")
+			}
 		}
 	}
 }
