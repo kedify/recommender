@@ -6,13 +6,18 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 func evaluateJVM(f *Finding, specLimit float64) {
+	ceiling := require(f, "heap_max", "")
+	limit := require(f, "container_limit", "")
+	limitsVerified := ceiling.Min > 0 && ceiling.Min == ceiling.Max && limit.Min > 0 && limit.Min == limit.Max &&
+		(limit.Last == specLimit || limit.Last == math.Floor(specLimit/4096)*4096)
+	mismatch := len(f.Missing) == 0 && limitsVerified && ceiling.Last > limit.Last
 	used := require(f, "heap_used", "")
 	committed := require(f, "heap_committed", "")
-	ceiling := require(f, "heap_max", "")
 	native, direct := Reading{}, Reading{}
 	for _, r := range f.Readings {
 		switch r.Signal {
@@ -34,12 +39,26 @@ func evaluateJVM(f *Finding, specLimit float64) {
 			break
 		}
 	}
-	limit := require(f, "container_limit", "")
 	f.Summary = "Hold JVM changes until runtime and container measurements cover steady state"
+	for _, r := range f.Readings {
+		if r.Signal == "jvm_restart_backoff" {
+			f.Summary = fmt.Sprintf("Kubernetes is backing off JVM container restarts (%g total). The JVM cause is unknown", r.Last)
+			return
+		}
+	}
+	invalidMemory := (used.Samples > 0 && committed.Samples > 0 && (used.Last > committed.Last || used.Max > committed.Max)) ||
+		(ceiling.Samples > 0 && committed.Max > ceiling.Min) || (limit.Samples > 0 && resident.Max > limit.Max) ||
+		(resident.Samples > 0 && working.Max > resident.Max)
+	if mismatch && !invalidMemory {
+		f.State = "mismatch"
+		f.Summary = fmt.Sprintf("The effective heap maximum of %s MiB exceeds the container limit of %s MiB",
+			strconv.FormatFloat(ceiling.Last/(1<<20), 'f', -1, 64), strconv.FormatFloat(limit.Last/(1<<20), 'f', -1, 64))
+		return
+	}
 	if len(f.Missing) > 0 {
 		return
 	}
-	if ceiling.Min <= 0 || ceiling.Min != ceiling.Max || (limit.Last != specLimit && limit.Last != math.Floor(specLimit/4096)*4096) || limit.Min <= 0 || limit.Min != limit.Max || used.Last > committed.Last || used.Max > committed.Max || committed.Max > ceiling.Min || resident.Max > limit.Max || working.Max > resident.Max {
+	if !limitsVerified || invalidMemory {
 		f.Missing = []string{"consistent effective heap and container limits"}
 		return
 	}

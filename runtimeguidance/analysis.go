@@ -18,7 +18,7 @@ const DedicatedGPUInventory = "dedicated-v1"
 
 const (
 	Metric      = "kedify_insights_runtime_sample"
-	Version     = "runtime-guidance/v2"
+	Version     = "runtime-guidance/v3"
 	Window      = 15 * time.Minute
 	maxGap      = 90 * time.Second
 	QueryWindow = Window + maxGap
@@ -89,6 +89,7 @@ type definition struct{ resource, source, origin, unit string }
 var fields = map[string]definition{
 	"exclusive":              {"gpu", "device-inventory", "configured", "dedicated"},
 	"jvm_expected":           {"jvm", "kubernetes", "configured", "container"},
+	"jvm_restart_backoff":    {"jvm", "kubernetes", "measured", "restarts"},
 	"allocation":             {"gpu", "kubernetes", "configured", "devices"},
 	"utilization":            {"gpu", "dcgm", "measured", "%"},
 	"framebuffer_used":       {"gpu", "dcgm", "measured", "MiB"},
@@ -135,11 +136,31 @@ func Analyze(scope Scope, input []Series) []Finding {
 	allocated := false
 	allocationAmbiguous := false
 	seen := map[[3]string]bool{}
+	jvmMarkerTimes := map[string]int64{}
+	ambiguousJVMStatus := map[string]bool{}
 	for _, s := range input {
 		def, ok := fields[s.Signal]
 		start, owned := scope.CurrentPods[s.PodUID]
 		if !ok || !owned || s.PodUID == "" || s.Namespace != t.Namespace || s.Container != t.Container || (s.WorkloadUID != "" && s.WorkloadUID != t.WorkloadUID) || (s.Revision != "" && s.Revision != t.Release) {
 			continue
+		}
+		// Native JVM status describes the named Pod/container even between runs.
+		// Exporter values still require a known running-container lifetime.
+		nativeStatus := s.Source == "kubernetes" && (s.Signal == "jvm_expected" || s.Signal == "jvm_restart_backoff") &&
+			s.WorkloadUID == t.WorkloadUID && s.Revision == t.Release && s.Device == "" && s.Profile == ""
+		if nativeStatus && start <= 0 {
+			start = max(int64(1), scope.At-maxGap.Milliseconds())
+		}
+		if s.Signal == "jvm_restart_backoff" {
+			if !nativeStatus || len(s.Values) == 0 || len(s.Values) > 2048 {
+				continue
+			}
+			// This is the current backoff count, not a series of restart events.
+			last := s.Values[len(s.Values)-1]
+			if last.Timestamp < max(start, scope.At-maxGap.Milliseconds()) || last.Timestamp > scope.At || last.Value < 1 || last.Value > math.MaxInt32 || math.Trunc(last.Value) != last.Value {
+				continue
+			}
+			s.Values = s.Values[len(s.Values)-1:]
 		}
 		group := def.resource
 		if _, ok := groups[group]; !ok {
@@ -162,6 +183,9 @@ func Analyze(scope Scope, input []Series) []Finding {
 		}
 		key := [3]string{s.PodUID, s.Signal, s.Device}
 		if seen[key] {
+			if nativeStatus {
+				ambiguousJVMStatus[s.PodUID] = true
+			}
 			if s.Signal == "allocation" {
 				allocationAmbiguous = true
 			}
@@ -181,6 +205,9 @@ func Analyze(scope Scope, input []Series) []Finding {
 			allocated = allocated || r.Coverage > 0
 			hours += integral / float64(time.Hour.Milliseconds())
 		}
+		if nativeStatus && s.Signal == "jvm_expected" && r.Last == 1 {
+			jvmMarkerTimes[s.PodUID] = r.LastAt
+		}
 		groups[group] = append(groups[group], r)
 	}
 	var out []Finding
@@ -188,6 +215,16 @@ func Analyze(scope Scope, input []Series) []Finding {
 		rows, ok := groups[group]
 		if !ok {
 			continue
+		}
+		if group == "jvm" {
+			// A backoff and the marker for its JVM container must come from the same
+			// inventory pass. A newer marker, including one after recovery, clears it.
+			rows = slices.DeleteFunc(rows, func(r Reading) bool {
+				return r.Signal == "jvm_restart_backoff" && (ambiguousJVMStatus[r.PodUID] || jvmMarkerTimes[r.PodUID] != r.LastAt)
+			})
+			if len(rows) == 0 && !invalid[group] {
+				continue
+			}
 		}
 		slices.SortFunc(rows, func(a, b Reading) int {
 			return strings.Compare(a.PodUID+"/"+a.Signal+"/"+a.Device, b.PodUID+"/"+b.Signal+"/"+b.Device)

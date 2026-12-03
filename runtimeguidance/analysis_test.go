@@ -321,3 +321,105 @@ func TestPrometheusLeftOpenRangeAndJitter(t *testing.T) {
 		t.Fatal("unobserved gap accepted")
 	}
 }
+
+func TestJVMHeapLimitMismatch(t *testing.T) {
+	// Sustained heap, GC and working-set pressure would otherwise qualify for a
+	// limit trial. A configuration mismatch is a separate finding.
+	input := jvm()
+	input[0] = series("heap_used", 244<<20, "")
+	input[1] = series("heap_committed", 245<<20, "")
+	input[2] = series("heap_max", 264<<20, "")
+	input[5] = series("gc_fraction", 0.1, "")
+	input[6] = series("container_used", 255<<20, "")
+	input[8] = series("container_working_set", 246<<20, "")
+	f := Analyze(target(), input)[0]
+	if f.State != "mismatch" || f.Proposed != 0 || !strings.Contains(f.Summary, "264 MiB") || !strings.Contains(f.Summary, "256 MiB") {
+		t.Fatal(f)
+	}
+
+	// Both limits alone can establish this observation. Missing GC and native
+	// memory stay visible and cannot turn the observation into a sizing trial.
+	limits := []Series{series("heap_max", 512<<20, ""), series("container_limit", 256<<20, "")}
+	f = Analyze(target(), limits)[0]
+	if f.State != "mismatch" || f.Proposed != 0 || len(f.Missing) == 0 || !strings.Contains(f.Summary, "512 MiB") {
+		t.Fatal(f)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Scope, []Series)
+	}{
+		{"unverified applied limit", func(s *Scope, _ []Series) { s.MemoryLimitBytes = 0 }},
+		{"partial inventory", func(s *Scope, _ []Series) { s.Complete = false }},
+		{"young JVM", func(s *Scope, _ []Series) { s.CurrentPods["p"] = at - 60000 }},
+		{"changing ceiling", func(_ *Scope, s []Series) { s[0].Values[3].Value /= 2 }},
+		{"stale ceiling", func(_ *Scope, s []Series) { s[0].Values = s[0].Values[:3] }},
+		{"equal ceilings", func(_ *Scope, s []Series) { s[0] = series("heap_max", 256<<20, "") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := target()
+			input := []Series{series("heap_max", 512<<20, ""), series("container_limit", 256<<20, "")}
+			tc.change(&scope, input)
+			f := Analyze(scope, input)[0]
+			if f.State != "held" || f.Proposed != 0 {
+				t.Fatal(f)
+			}
+		})
+	}
+}
+
+func TestJVMRestartBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Scope, []Series) []Series
+		want   bool
+	}{
+		{"current native status", func(_ *Scope, s []Series) []Series { return s }, true},
+		{"cleared by newer inventory", func(_ *Scope, s []Series) []Series { s[1].Values[0].Timestamp--; return s }, false},
+		{"prior container lifetime", func(scope *Scope, s []Series) []Series {
+			scope.CurrentPods["p"] = at
+			s[0].Values[0].Timestamp--
+			s[1].Values[0].Timestamp--
+			return s
+		}, false},
+		{"stale native pair", func(_ *Scope, s []Series) []Series {
+			for i := range s {
+				s[i].Values[0].Timestamp -= 120000
+			}
+			return s
+		}, false},
+		{"different release", func(_ *Scope, s []Series) []Series { s[1].Revision = "old"; return s }, false},
+		{"unmarked container", func(_ *Scope, s []Series) []Series { return s[1:] }, false},
+		{"unverified workload", func(_ *Scope, s []Series) []Series { s[1].WorkloadUID = ""; return s }, false},
+		{"exporter supplied count", func(_ *Scope, s []Series) []Series { s[1].Source = "jvm-exporter"; return s }, false},
+		{"fractional count", func(_ *Scope, s []Series) []Series { s[1].Values[0].Value = 2.5; return s }, false},
+		{"ambiguous backoff", func(_ *Scope, s []Series) []Series { return append(s, s[1]) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := target()
+			scope.Complete = false
+			scope.CurrentPods["p"] = 0 // The waiting container has no running start time.
+			input := []Series{series("jvm_expected", 1, ""), series("jvm_restart_backoff", 3, "")}
+			for i := range input {
+				input[i].Values = input[i].Values[len(input[i].Values)-1:]
+			}
+			input = tc.change(&scope, input)
+			input = append(input, series("heap_max", 128<<20, ""))
+			f := Analyze(scope, input)[0]
+			var found bool
+			for _, r := range f.Readings {
+				if r.Signal == "heap_max" && scope.CurrentPods["p"] == 0 {
+					t.Fatal("previous lifetime exposed", r)
+				}
+				if r.Signal == "jvm_restart_backoff" {
+					found = true
+					if r.Last != 3 || r.Samples != 1 || r.Origin != "measured" || r.Source != "kubernetes" {
+						t.Fatal(r)
+					}
+				}
+			}
+			if found != tc.want || strings.Contains(f.Summary, "backing off") != tc.want || f.State != "held" || f.Proposed != 0 {
+				t.Fatalf("want backoff %v: got %s, %+v", tc.want, f.Summary, f.Readings)
+			}
+		})
+	}
+}
