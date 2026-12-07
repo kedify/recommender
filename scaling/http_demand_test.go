@@ -109,6 +109,14 @@ func TestSumHTTPRequiresDistinctMatchedSources(t *testing.T) {
 		t.Fatal("mixed route epochs")
 	}
 	rs[0].Rows[0].UID = "route"
+	// The previous gateway disconnects. All receivers still answer but their
+	// empty local queues cannot supply a measured zero for the missing gateway.
+	previous := rs[0].Rows[0]
+	rs[0].Rows[0] = rs[1].Rows[0]
+	if sum() != nil {
+		t.Fatal("missing managed gateway became a measured zero")
+	}
+	rs[0].Rows[0] = previous
 	rs[0].Rows[0].ExternalAt = 0
 	c.CeilingMetric.HTTPScaler = "kedify-envoy-http"
 	if sum() != nil {

@@ -242,7 +242,9 @@ func sumHTTP(key string, c Config, pods []HTTPPod, responses []httpResponse, sta
 		d.At = min(d.At, resp.At)
 		members = append(members, fmt.Sprintf("%s/%d", pods[i].uid, pods[i].started))
 	}
-	if count == 0 || m.HTTPScaler == "kedify-envoy-http" && !external {
+	// An idle interceptor cannot vouch for a disconnected Envoy. A real zero
+	// requires a fresh gateway flush; direct positive traffic remains reportable.
+	if count == 0 || !external && (m.HTTPScaler == "kedify-envoy-http" || !local) {
 		return nil
 	}
 	if m.HTTPScaler == "kedify-http" && (len(expected) == 0 || len(peers) != len(expected) || external && local) {
