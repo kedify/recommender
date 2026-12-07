@@ -81,7 +81,7 @@ func TestSumHTTPRequiresDistinctMatchedSources(t *testing.T) {
 	c := Config{OwnerUID: "owner", CeilingMetric: &CeilingMetric{HTTPScaler: "kedify-http", HTTPMetric: "concurrency", Target: 3000}}
 	pods := []HTTPPod{{Name: "p1", uid: "one", started: 1}, {Name: "p2", uid: "two", started: 1}}
 	row := httpRow{Key: "ns/app", OwnerUID: "owner", UID: "route", Mode: "concurrency", Generation: 2, Target: 3, WindowMS: 60000, BucketMS: 1000, Rate: pointer(2.0), InFlight: pointer(4)}
-	rs := []httpResponse{{Pod: "p1", Version: 1, At: now, Rows: []httpRow{row}}, {Pod: "p2", Version: 1, At: now, Rows: []httpRow{row}}}
+	rs := []httpResponse{{Pod: "p1", Version: 1, StartedAt: 1, At: now, Rows: []httpRow{row}}, {Pod: "p2", Version: 1, StartedAt: 1, At: now, Rows: []httpRow{row}}}
 	sum := func() *HTTPDemand { return sumHTTP("ns/app", c, pods, rs, true, now) }
 	rs[0].Rows[0].Gateways = &gatewayProof{Expected: []string{"gateway"}, Reported: map[string]string{"gateway": "stream"}}
 	rs[0].Rows[0].ExternalAt = now

@@ -300,8 +300,8 @@ func driverFinding(in Input, issue string) Result {
 	r.Next = "Other triggers can tie. Limits and stabilization can change the final replica count."
 	if last.ControllerDesired != nil && *last.ControllerDesired == in.Config.Max {
 		r.Next += " The HPA desired count is at the configured maximum."
-	} else if last.ControllerDesired != nil && *last.ControllerDesired == in.Config.Min {
-		r.Next += " The HPA desired count is at the configured minimum."
+	} else if last.ControllerDesired != nil && *last.ControllerDesired == max(1, in.Config.Min) {
+		r.Next += " The HPA desired count is at the HPA minimum."
 	}
 	if len(cfg.Signals) == 2 {
 		var values []string

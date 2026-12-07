@@ -50,6 +50,9 @@ func confirmHTTP(m *CeilingMetric, window []Sample, replicas int) string {
 	if m.HTTPScaler != "kedify-http" {
 		return "Check a separately measured demand signal before raising the ceiling."
 	}
+	if m.HTTPMetric != "requestRate" && m.HTTPMetric != "concurrency" {
+		return "Verify the selected HTTP metric."
+	}
 	var source HTTPSource
 	var first, last int64
 	for _, s := range window {

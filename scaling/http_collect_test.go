@@ -41,7 +41,7 @@ func TestHTTPInventoryReadBudget(t *testing.T) {
 		live     int
 		verified bool
 	}{
-		{"two candidates", 1, true}, {"restricted", 4, true}, {"below cap", 0, false}, {"unknown fleet", 0, false}, {"missing gateway", 0, false}, {"unapproved", 0, false}, {"different demand", 0, false}, {"slice changed", 1, false}, {"restricted hold", 3, false},
+		{"two candidates", 1, true}, {"restricted", 4, true}, {"below cap", 0, false}, {"unknown fleet", 0, false}, {"restarted", 0, false}, {"older producer", 0, false}, {"missing gateway", 0, false}, {"unapproved", 0, false}, {"different demand", 0, false}, {"slice changed", 1, false}, {"restricted hold", 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := controllerSample(1000, true, 1, 2, 2)
@@ -88,6 +88,13 @@ func TestHTTPInventoryReadBudget(t *testing.T) {
 			fetch := func(_ context.Context, _ HTTPPod, _ string, out any) error {
 				resp := out.(*httpResponse)
 				resp.Version = 1
+				resp.StartedAt = now.Add(-2 * time.Minute).UnixMilli()
+				if tc.name == "restarted" {
+					resp.StartedAt = now.UnixMilli()
+				}
+				if tc.name == "older producer" {
+					resp.StartedAt = 0
+				}
 				resp.Pod = pod.Name
 				resp.At = now.UnixMilli()
 				for _, o := range batch {

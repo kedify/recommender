@@ -169,10 +169,11 @@ func (h *HTTPSampler) CollectWithInventory(ctx context.Context, inventory, live 
 }
 
 type httpResponse struct {
-	Pod     string
-	Version int
-	At      int64
-	Rows    []httpRow
+	StartedAt int64
+	Pod       string
+	Version   int
+	At        int64
+	Rows      []httpRow
 }
 type gatewayProof struct {
 	Expected []string
@@ -257,14 +258,14 @@ func sumHTTP(key string, c Config, pods []HTTPPod, responses []httpResponse, sta
 			}
 			local = local || r.Mixed || (r.ExternalAt == 0 && (*r.Rate > 0 || *r.InFlight > 0))
 		}
-		if resp.At-pods[i].started < r.WindowMS {
+		if resp.StartedAt <= 0 || resp.At-resp.StartedAt < r.WindowMS || resp.At-pods[i].started < r.WindowMS {
 			d.Verified = false
 		}
 		rate += *r.Rate
 		concurrency += *r.InFlight
 		count++
 		d.At = min(d.At, resp.At)
-		members = append(members, fmt.Sprintf("%s/%d", pods[i].uid, pods[i].started))
+		members = append(members, fmt.Sprintf("%s/%d", pods[i].uid, resp.StartedAt))
 	}
 	// An idle interceptor cannot vouch for a disconnected Envoy. A real zero
 	// requires a fresh gateway flush; direct positive traffic remains reportable.
