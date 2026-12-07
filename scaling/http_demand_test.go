@@ -8,12 +8,15 @@ import (
 
 // Pass through the Agent gauge representation used by the managed hourly reader.
 func TestHTTPReplicaCeilingRoundTrip(t *testing.T) {
-	for _, tc := range []string{"concurrency", "requestRate", "external", "partial", "rollout", "different demand", "stale", "missing value", "lost sample", "zero"} {
+	for _, tc := range []string{"concurrency", "requestRate", "external", "above budget", "partial", "rollout", "different demand", "stale", "missing value", "lost sample", "zero"} {
 		t.Run(tc, func(t *testing.T) {
 			c := genericInput().Config
 			c.Min = 1
 			c.Max = 2
 			c.MaxSafeReplicas = 4
+			if tc == "above budget" {
+				c.MaxSafeReplicas = 3
+			}
 			mode := "concurrency"
 			if tc == "requestRate" {
 				mode = tc
@@ -33,6 +36,9 @@ func TestHTTPReplicaCeilingRoundTrip(t *testing.T) {
 				total := 10 + i%2
 				s.CeilingReading = pointer(int64(total * 500))
 				d := &HTTPDemand{HTTPSource: HTTPSource{SourceID: strings.Repeat("a", 32), Verified: true, WindowMS: 60000, BucketMS: 1000}, At: s.At, Rate: pointer(2.6), InFlight: pointer(total)}
+				if tc == "above budget" {
+					d.Verified = false
+				}
 				if mode == "requestRate" {
 					d.Rate = pointer(float64(total) - 0.25)
 					d.InFlight = pointer(1)
@@ -68,6 +74,9 @@ func TestHTTPReplicaCeilingRoundTrip(t *testing.T) {
 				t.Fatal(findings)
 			}
 			r := findings[0]
+			if tc == "above budget" && !strings.Contains(r.Next, "approved ceiling of 3") {
+				t.Fatal(r.Next)
+			}
 			numeric := tc == "concurrency" || tc == "requestRate"
 			if numeric != (r.Proposed != nil) || numeric && *r.Proposed != 4 || r.Latest.HTTPDemand == nil || tc == "external" && !strings.Contains(r.Next, "gateway coverage") {
 				t.Fatal(r.Next, r.Proposed)

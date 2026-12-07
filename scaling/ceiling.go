@@ -301,15 +301,15 @@ func applyCeiling(r *Result, limited []Sample) {
 		r.Next = "Demand moved in only one direction or stayed flat. Observe a settled window before choosing a ceiling."
 		return
 	}
+	if candidate > c.MaxSafeReplicas {
+		r.Next = fmt.Sprintf("The HPA reading implies %d replicas, above the workload's approved ceiling of %d.", candidate, c.MaxSafeReplicas)
+		return
+	}
 	if isHTTP {
 		if reason := confirmHTTP(m, window, candidate); reason != "" {
 			r.Next = reason
 			return
 		}
-	}
-	if candidate > c.MaxSafeReplicas {
-		r.Next = fmt.Sprintf("Demand points to %d replicas, above the workload's approved ceiling of %d.", candidate, c.MaxSafeReplicas)
-		return
 	}
 	r.Proposed = pointer(candidate)
 	if m.Kind == cpuUtilization {
