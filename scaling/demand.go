@@ -44,11 +44,10 @@ func declaredDemand(so object, index int, t trigger) string {
 		_, minClamp := t.Metadata["clampMin"]
 		_, maxClamp := t.Metadata["clampMax"]
 		op := t.Metadata["operationOverTime"]
-		if !prometheusSeries.MatchString(t.Metadata["metricQuery"]) || minClamp || maxClamp ||
-			(op != "" && op != "last_one" && !(op == "rate" && units == "work-per-second")) {
+		current := op == "" || op == "last_one" || op == "rate" && units == "work-per-second"
+		if !prometheusSeries.MatchString(t.Metadata["metricQuery"]) || minClamp || maxClamp || !current {
 			return ""
 		}
-
 	}
 	return units
 }
