@@ -47,7 +47,7 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			so.Spec.Triggers = []trigger{{Type: "metrics-api", MetricType: "AverageValue"}}
+			so.Spec.Triggers = []trigger{{Type: "metrics-api", MetricType: "AverageValue", Metadata: map[string]string{"valueLocation": "depth", "targetValue": "10"}}}
 			so.Status.ExternalMetricNames = []string{"s0-metric-api-depth"}
 			if err := json.Unmarshal([]byte(`{"spec":{"metrics":[{"type":"External","external":{"metric":{"name":"s0-metric-api-depth","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"target":{"type":"AverageValue","averageValue":"10"}}}]},"status":{"currentMetrics":[{"type":"External","external":{"metric":{"name":"s0-metric-api-depth","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"current":{"averageValue":"14500m"}}}]}}`), &h); err != nil {
 				t.Fatal(err)
@@ -67,6 +67,11 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 				t.Fatal("missing request")
 			}
 		} else {
+			so.Spec.Triggers[0].Metadata["targetValue"] = "20"
+			if ceilingMetric(so, h, d) != nil {
+				t.Fatal("accepted previous generated HPA target")
+			}
+			so.Spec.Triggers[0].Metadata["targetValue"] = "10"
 			h.Status.CurrentMetrics[0].External.Metric.Selector.MatchLabels["scaledobject.keda.sh/name"] = "other"
 			if m.current(h, "worker") != nil {
 				t.Fatal("unrelated status metric")

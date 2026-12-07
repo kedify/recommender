@@ -109,7 +109,7 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 		}
 		if target := metricMilli(x.Target.AverageValue); target > 0 {
 			switch t.Type {
-			case "kedify-http", "kedify-envoy-http", "kedify-otel", "kedify-kafka", "kafka":
+			case "redis", "metrics-api", "kedify-http", "kedify-envoy-http", "kedify-otel", "kedify-kafka", "kafka":
 				if !matchesExternalSettings(so, 0, t, x.Metric.Name, target) {
 					return nil
 				}
