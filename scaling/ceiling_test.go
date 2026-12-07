@@ -103,7 +103,7 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 }
 
 func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
-	for _, mode := range []string{"numeric", "OTel in http namespace", "legacy rabbit ratio", "legacy untyped query", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
+	for _, mode := range []string{"numeric", "legacy exclusive Redis", "legacy shared Redis", "legacy Redis target mismatch", "OTel in http namespace", "legacy rabbit ratio", "legacy untyped query", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
 		t.Run(mode, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
@@ -116,6 +116,14 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 			}
 			if strings.HasPrefix(mode, "legacy ") {
 				c.CeilingMetric.Demand = ""
+			}
+			if strings.Contains(mode, "Redis") {
+				c.CeilingMetric.Name = "s0-redis-orders"
+				c.RedisExtension, c.Exclusive, c.Mapped = true, mode != "legacy shared Redis", true
+				c.Metric, c.TargetItems = c.CeilingMetric.Name, 10
+				if mode == "legacy Redis target mismatch" {
+					c.TargetItems++
+				}
 			}
 			if mode == "legacy rabbit ratio" {
 				c.CeilingMetric.Name = "s0-rabbitmq-work"
@@ -207,10 +215,13 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 				}
 				return
 			}
+			if strings.Contains(mode, "Redis") && len(got) == 2 && got[1].Setting == "redis-activation" {
+				got = got[:1]
+			}
 			if len(got) != 1 || got[0].Setting != ReplicaCeiling || got[0].Field != "spec.maxReplicaCount" {
 				t.Fatal(got)
 			}
-			if mode == "numeric" || mode == "OTel in http namespace" || mode == "cpu numeric" {
+			if mode == "numeric" || mode == "legacy exclusive Redis" || mode == "OTel in http namespace" || mode == "cpu numeric" {
 				want := 6
 				if mode == "cpu numeric" {
 					want = 5

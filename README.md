@@ -481,7 +481,7 @@ Makefile follows the CI pin.
 
 ### External demand for ScaledObject replica ceilings
 
-For a query-backed trigger, the workload owner can declare what its **returned total** measures. On the ScaledObject, set `insights.kedify.io/demand-<zero-based trigger index>` to `<metadata.generation>:ready-items` or `<metadata.generation>:work-per-second`. For example, `insights.kedify.io/demand-0: "3:ready-items"` applies to the first trigger at generation 3. Renew the declaration after checking a changed spec. Remove it if the external source changes meaning.
+For a query-backed trigger, the workload owner can declare what its **returned total** measures. On the ScaledObject, set `insights.kedify.io/demand-<zero-based trigger index>` to `<metadata.generation>:ready-items` or `<metadata.generation>:work-per-second`. For example, `insights.kedify.io/demand-0: "3:ready-items"` applies to the first trigger at generation 3. The annotation is part of the desired configuration. Check the source when copying or recreating a manifest, renew the generation after checking a changed spec, and remove the annotation if the external source changes meaning.
 
 Declare ready items only when more replicas of this workload can claim them in parallel. Declare work per second only for a current workload-wide measured rate and a target in the same units per worker. Check scope, freshness and missing-data behavior at the source. A ratio, cumulative counter, per-worker average, forecast or filled sample needs separate demand evidence. The owner also supplies `insights.kedify.io/max-safe-replicas` after checking quota, downstream capacity and cost.
 
