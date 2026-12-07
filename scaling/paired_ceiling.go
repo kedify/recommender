@@ -14,7 +14,7 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 		return false
 	}
 	selected := s.DriverSelection - 1
-	if !pairDemandKnown(c, s) {
+	if !pairDemandKnown(c, s) || !independentLeader(c, s) {
 		return false
 	}
 	for i, signal := range c.Driver.Signals {
@@ -42,21 +42,41 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 	return true
 }
 
-// Do not attest a sample to older consumers if an undeclared query
+// Do not attest a sample to older consumers if an undeclared source
 // supplies the winning count, corroborates it or resolves its rounding.
 func pairDemandKnown(c Config, s Sample) bool {
 	selected := s.DriverSelection - 1
 	leader, other := c.Driver.Signals[selected], c.Driver.Signals[1-selected]
-	if queryMetric(leader.Type) && !validDeclaredDemand(leader.Demand) {
+	if !pairSourceKnown(c, leader) {
 		return false
 	}
-	if !queryMetric(other.Type) || validDeclaredDemand(other.Demand) {
+	if pairSourceKnown(c, other) {
 		return true
 	}
 	if needsMeasuredPeer(leader.Type) {
 		return false
 	}
 	if leader.Kind != externalAverage {
+		return true
+	}
+	low, high, ok := externalBand(c.Max, *s.DriverReadings[selected], leader.Target)
+	return ok && low == high
+}
+
+func pairSourceKnown(c Config, signal DriverSignal) bool {
+	if signal.Type == "redis" {
+		return c.Exclusive || signal.Demand == "ready-items"
+	}
+	return !queryMetric(signal.Type) || validDeclaredDemand(signal.Demand)
+}
+
+// A forecast or a potentially mixed HTTP competitor cannot narrow a measured
+// external winner's rounding interval, even when the HPA names the winner.
+func independentLeader(c Config, s Sample) bool {
+	selected := s.DriverSelection - 1
+	leader, other := c.Driver.Signals[selected], c.Driver.Signals[1-selected]
+	uncertainPeer := needsMeasuredPeer(other.Type) || isKafkaScaler(other.Type) && !other.PartitionBounded
+	if leader.Kind != externalAverage || needsMeasuredPeer(leader.Type) || !uncertainPeer {
 		return true
 	}
 	low, high, ok := externalBand(c.Max, *s.DriverReadings[selected], leader.Target)
@@ -229,9 +249,7 @@ func applyPairCeiling(r *Result, window []Sample) {
 			r.Next = "The forecast reached the cap. Wait for a measured external trigger to support the same increase."
 			return
 		}
-		// An ambiguous HTTP competitor must not resolve the named measured
-		// leader's rounding interval.
-		if isHTTPScaler(other.Type) && !needsPeer && c.Driver.Signals[selected].Kind == externalAverage && !measuredExternalSupports(c, s, selected, candidate) {
+		if !independentLeader(c, s) {
 			r.Next = "The measured trigger's rounded reading does not independently establish a higher ceiling."
 			return
 		}

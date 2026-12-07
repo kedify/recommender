@@ -3,6 +3,7 @@ package scaling
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -102,14 +103,18 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 }
 
 func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
-	for _, mode := range []string{"numeric", "legacy rabbit ratio", "legacy untyped query", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
+	for _, mode := range []string{"numeric", "OTel in http namespace", "legacy rabbit ratio", "legacy untyped query", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
 		t.Run(mode, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
 			c.Max = 4
 			c.MaxSafeReplicas = 7
 			c.CeilingMetric = &CeilingMetric{Kind: externalAverage, Name: "s0-metric-api-depth", Target: 10000, Demand: "ready-items"}
-			if mode == "legacy rabbit ratio" || mode == "legacy untyped query" {
+			if mode == "OTel in http namespace" {
+				c.Namespace = "http"
+				c.CeilingMetric.Name = "s0-http-" + c.Owner
+			}
+			if strings.HasPrefix(mode, "legacy ") {
 				c.CeilingMetric.Demand = ""
 			}
 			if mode == "legacy rabbit ratio" {
@@ -205,7 +210,7 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 			if len(got) != 1 || got[0].Setting != ReplicaCeiling || got[0].Field != "spec.maxReplicaCount" {
 				t.Fatal(got)
 			}
-			if mode == "numeric" || mode == "cpu numeric" {
+			if mode == "numeric" || mode == "OTel in http namespace" || mode == "cpu numeric" {
 				want := 6
 				if mode == "cpu numeric" {
 					want = 5

@@ -186,7 +186,7 @@ func bindDriver(so object, i int, t trigger, m metric) (driverBinding, bool) {
 			return b, false
 		}
 		b.signal = DriverSignal{Type: t.Type, Kind: externalAverage, Target: target}
-		if queryMetric(t.Type) {
+		if queryMetric(t.Type) || t.Type == "redis" {
 			b.signal.Demand = declaredDemand(so, i, t)
 		}
 		if t.Type == "kedify-http" || t.Type == "kedify-envoy-http" {

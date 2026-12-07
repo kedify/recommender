@@ -266,16 +266,17 @@ func applyCeiling(r *Result, limited []Sample) {
 	}
 	// Older single-trigger observations supplied the generated name but could
 	// not distinguish a forecast or attest Kafka partition capacity.
-	isHTTP := m != nil && (m.HTTPMetric != "" || strings.HasPrefix(m.Name, "s0-http-"))
+	untyped := m != nil && m.Kind == externalAverage && m.Demand == ""
+	isHTTP := m != nil && (m.HTTPMetric != "" || untyped && strings.HasPrefix(m.Name, "s0-http-"))
 	if isHTTP && m.HTTPScaler != "kedify-http" {
 		r.Next = confirmHTTP(m, window, 0)
 		return
 	}
-	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-predicted-") {
+	if untyped && strings.HasPrefix(m.Name, "s0-predicted-") {
 		r.Next = "A forecast alone cannot establish measured workload demand."
 		return
 	}
-	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-kafka-") && !m.PartitionBounded {
+	if untyped && strings.HasPrefix(m.Name, "s0-kafka-") && !m.PartitionBounded {
 		r.Next = "Verify Kafka partition capacity with a current observation before raising the ceiling."
 		return
 	}

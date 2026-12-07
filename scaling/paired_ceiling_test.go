@@ -15,6 +15,7 @@ func TestScalerMappingMatchesEffectiveNameAndTarget(t *testing.T) {
 		metadata   map[string]string
 		target     int64
 	}{
+		{"kubernetes-workload", "s1-workload-lab", map[string]string{"value": "2.5"}, 2500},
 		{"redis", "s1-redis-orders-west", map[string]string{"listName": "orders:west", "activationListLength": "1"}, 5000},
 		{"kedify-http", "s1-http-lab_002Fworker", map[string]string{"scalingMetric": "requestRate"}, 100000},
 		{"kedify-envoy-http", "s1-http-lab_002Fworker", map[string]string{"scalingMetric": "concurrency", "targetValue": "5"}, 5000},
@@ -56,10 +57,12 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		want int
 	}{
 		{"queue and idle HTTP", 4},
+		{"undeclared Redis cardinality", 0},
 		{"HTTP as the only pressure", 0},
 		{"HTTP with quieter measured demand", 0},
 		{"queue leads busy HTTP", 4},
 		{"HTTP cannot resolve queue rounding", 0},
+		{"forecast competitor cannot resolve queue rounding", 0},
 		{"CPU leads HTTP within one step", 3},
 		{"CPU leads HTTP above one step", 0},
 		{"HTTP confirmed by measured rate", 4},
@@ -100,6 +103,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
+			c.Exclusive = tc.name != "undeclared Redis cardinality"
 			c.TriggerCount, c.Min, c.Max, c.MaxSafeReplicas = 2, 1, 2, 4
 			c.Driver = &DriverConfig{Signals: []DriverSignal{{Type: "redis", Kind: externalAverage, Target: 10000},
 				{Type: "metrics-api", Kind: externalAverage, Target: 10000, Demand: "work-per-second"}}}
@@ -117,7 +121,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 					c.Driver.Signals[1].PartitionBounded = tc.name == "HTTP with partition-bounded Kafka"
 				}
 			}
-			if tc.name == "HTTP cannot resolve queue rounding" {
+			if strings.Contains(tc.name, "cannot resolve queue rounding") {
 				c.Driver.Signals[0].Target = 10001
 			}
 			if tc.name == "forecast with historical query" {
@@ -125,6 +129,10 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 			}
 			if strings.Contains(tc.name, "forecast") {
 				c.Driver.Signals[0].Type = "kedify-predictive"
+			}
+			if tc.name == "forecast competitor cannot resolve queue rounding" {
+				c.Driver.Signals[0].Type = "redis"
+				c.Driver.Signals[1].Type = "kedify-predictive"
 			}
 			if tc.name == "forecast second with intermittent current limit" {
 				c.Driver.Signals[0], c.Driver.Signals[1] = c.Driver.Signals[1], c.Driver.Signals[0]
@@ -158,8 +166,8 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 						v, w = 0, v
 						s.DriverSelection = 2
 					}
-				case "HTTP cannot resolve queue rounding":
-					v, w = 15002, 15500
+				case "HTTP cannot resolve queue rounding", "forecast competitor cannot resolve queue rounding":
+					v, w = 15002+int64(i%2), 15500
 				case "forecast with a quieter sibling in the same band", "HTTP with quieter measured demand", "queue leads busy HTTP":
 					w = 15500 + int64(i%2)*100
 				case "tie", "corroborated forecast", "forecast with historical query", "HTTP confirmed by measured rate", "Envoy HTTP confirmed by measured rate", "forecast with HTTP as only witness", "HTTP with historical Kafka", "HTTP with partition-bounded Kafka":
