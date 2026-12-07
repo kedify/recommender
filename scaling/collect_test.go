@@ -14,7 +14,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 	const owner = "worker"
 	now := time.Unix(1700000000, 0).UTC()
 	for _, tc := range []struct{ name, want string }{
-		{"healthy", ""}, {"denied", "Raw trigger read is denied"}, {"stale", "Raw trigger reading is stale or invalid"},
+		{"healthy", ""}, {"previous list", "Generated settings differ from the owner"}, {"denied", "Raw trigger read is denied"}, {"stale", "Raw trigger reading is stale or invalid"},
 		{"scaler error", "Trigger reports scaler errors"}, {"fallback", "Controller is unhealthy, paused or in fallback"},
 		{"standalone", "Missing or competing autoscaler owner"}, {"second writer", "Missing or competing autoscaler owner"}, {"another owner", "Multiple ScaledObjects target this workload"},
 		{"KPA", "Verify the KPA version and effective defaults"}, {"class switch", "Requested and generated controller classes differ"}, {"canary", "Overlapping rollout or terminating Pods"},
@@ -28,7 +28,10 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 				so.Metadata.Annotations["autoscaling.kedify.io/class"] = "kpa"
 			}
 			so.Spec.ScaleTargetRef = ref{Name: "worker"}
-			so.Spec.Triggers = []trigger{{Type: "redis", Metadata: map[string]string{"listLength": "2", "activationListLength": "1"}}}
+			so.Spec.Triggers = []trigger{{Type: "redis", Metadata: map[string]string{"listName": "items", "listLength": "2", "activationListLength": "1"}}}
+			if tc.name == "previous list" {
+				so.Spec.Triggers[0].Metadata["listName"] = "new-list"
+			}
 			so.Status.HpaName = "keda-hpa-worker"
 			so.Status.ExternalMetricNames = []string{"s0-redis-items"}
 			so.Status.Conditions = []condition{{Type: "Ready", Status: "True"}, {Type: "Active", Status: "False"}, {Type: "Fallback", Status: "False"}, {Type: "Paused", Status: "False"}}

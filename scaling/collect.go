@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"maps"
 	"math"
 	"net/url"
@@ -61,7 +62,7 @@ func (m meta) ownedBy(api, kind, name, uid string) bool {
 	return false
 }
 func (m meta) excluded() bool {
-	switch m.Labels["insights.kedify.io/scrape"] {
+	switch strings.ToLower(m.Labels["insights.kedify.io/scrape"]) {
 	case "false", "disabled", "paused":
 		return true
 	}
@@ -218,6 +219,7 @@ func targets(r ref, name string, defaults bool) bool {
 	return r.APIVersion == "apps/v1" && r.Kind == "Deployment" && r.Name == name && name != ""
 }
 
+var metricPathName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 var dnsName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
 
 // Collect reads at most MaxOwners ScaledObjects in one authorized namespace.
@@ -506,7 +508,7 @@ func observeRedis(ctx context.Context, read Reader, s *Snapshot, so object, sele
 	}
 	c.Metric = so.Status.ExternalMetricNames[0]
 	m := selected.Spec.Metrics[0]
-	if !strings.HasPrefix(c.Metric, "s0-redis-") || !dnsName.MatchString(c.Metric) || len(c.Metric) > 253 || m.Type != "External" || m.External == nil || m.External.Metric.Name != c.Metric || m.External.Metric.Selector.MatchLabels["scaledobject.keda.sh/name"] != c.Owner || len(m.External.Metric.Selector.MatchLabels) != 1 || len(m.External.Metric.Selector.MatchExpressions) > 0 || m.External.Target.Type != "AverageValue" || quantity(m.External.Target.AverageValue) != float64(c.TargetItems) || value(selected.Spec.MaxReplicas, 0) != c.Max || value(selected.Spec.MinReplicas, 1) != max(c.Min, 1) {
+	if !matchesExternalSettings(so, 0, t, c.Metric, int64(c.TargetItems)*1000) || !metricPathName.MatchString(c.Metric) || len(c.Metric) > 253 || m.Type != "External" || m.External == nil || m.External.Metric.Name != c.Metric || m.External.Metric.Selector.MatchLabels["scaledobject.keda.sh/name"] != c.Owner || len(m.External.Metric.Selector.MatchLabels) != 1 || len(m.External.Metric.Selector.MatchExpressions) > 0 || m.External.Target.Type != "AverageValue" || quantity(m.External.Target.AverageValue) != float64(c.TargetItems) || value(selected.Spec.MaxReplicas, 0) != c.Max || value(selected.Spec.MinReplicas, 1) != max(c.Min, 1) {
 		return "Generated settings differ from the owner"
 	}
 	c.Mapped = true
@@ -629,16 +631,18 @@ func observePods(ctx context.Context, read Reader, s *Snapshot, d deployment) st
 	return ""
 }
 func quantity(raw string) float64 {
-	divisor := 1.
-	if strings.HasSuffix(raw, "m") {
-		raw = strings.TrimSuffix(raw, "m")
-		divisor = 1000
-	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+	if raw == "" {
 		return -1
 	}
-	return v / divisor
+	q, err := resource.ParseQuantity(raw)
+	if err != nil {
+		return -1
+	}
+	v := q.AsApproximateFloat64()
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return -1
+	}
+	return v
 }
 func setting(m map[string]string, k string, d int) (int, error) {
 	if raw, ok := m[k]; ok {
