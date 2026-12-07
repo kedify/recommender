@@ -64,6 +64,14 @@ type Config struct {
 	WaitSeconds      int  `json:"waitSeconds"`
 }
 
+// RedisActivationMaxGap is the largest sample gap accepted for this queue wait objective.
+func (c Config) RedisActivationMaxGap() time.Duration {
+	if c.WaitSeconds <= 0 || c.WaitSeconds > 86400 {
+		return 0
+	}
+	return min(MaxGap, max(10*time.Second, time.Duration(c.WaitSeconds)*time.Second/2))
+}
+
 type Sample struct {
 	HTTPDemand           *HTTPDemand `json:"httpDemand,omitempty"`
 	DriverSelection      int         `json:"driverSelection,omitempty"`
@@ -180,7 +188,8 @@ func Evaluate(in Input, at time.Time) Result {
 		r.Next = "Confirm the target is the only consumer of this queue."
 		return r
 	}
-	if c.WaitSeconds <= 0 || c.WaitSeconds > 86400 {
+	maxGap := c.RedisActivationMaxGap().Milliseconds()
+	if maxGap == 0 {
 		r.Reason = "Queue wait objective is missing"
 		r.Next = "Set the acceptable queue wait in seconds."
 		return r
@@ -194,7 +203,6 @@ func Evaluate(in Input, at time.Time) Result {
 		cold, qualified, crossed, responded = false, false, false, false
 		start, wait, lastSingleton, wake, initialActive = 0, 0, 0, 0, 0
 	}
-	maxGap := min(MaxGap.Milliseconds(), max(int64(10_000), int64(c.WaitSeconds)*500))
 	for _, s := range in.Samples {
 		if prev != 0 && s.At <= prev {
 			r.Reason = "Observation timestamps conflict"
