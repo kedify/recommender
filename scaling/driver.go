@@ -25,7 +25,6 @@ type DriverConfig struct {
 	Issue   string         `json:"issue,omitempty"`
 }
 type DriverSignal struct {
-	Demand           string `json:"demand,omitempty"`
 	PartitionBounded bool   `json:"partitionBounded,omitempty"`
 	HTTPMetric       string `json:"httpMetric,omitempty"`
 	RequestMilliCPU  int64  `json:"requestMilliCPU,omitempty"`
@@ -186,9 +185,6 @@ func bindDriver(so object, i int, t trigger, m metric) (driverBinding, bool) {
 			return b, false
 		}
 		b.signal = DriverSignal{Type: t.Type, Kind: externalAverage, Target: target}
-		if queryMetric(t.Type) || t.Type == "redis" {
-			b.signal.Demand = declaredDemand(so, i, t)
-		}
 		if t.Type == "kedify-http" || t.Type == "kedify-envoy-http" {
 			b.signal.HTTPMetric = t.Metadata["scalingMetric"]
 		}

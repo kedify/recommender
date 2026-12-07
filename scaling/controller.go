@@ -115,7 +115,10 @@ func controllerFindings(in Input, at time.Time) []Result {
 	}
 	if c.Min > 0 && c.IdleReplicas == nil && c.CooldownExplicit {
 		add(Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", "The positive replica minimum keeps scale-to-zero disabled.", "Review removing the explicit cooldown on this ScaledObject. Check shared template variants first. HPA downscale stabilization still applies.", &c.CooldownSeconds)
-		out[len(out)-1].Remove = true
+		removal := &out[len(out)-1]
+		removal.Remove = true
+		removal.Confidence = pointer(95)
+		removal.ConfidenceReason = "The verified positive replica minimum and absence of an idle override disable scale-to-zero."
 	} else if c.Min == 0 && c.IdleReplicas == nil && c.InitialCooldown == 0 && c.TriggerCount == 1 && c.PollSeconds > 0 && c.PollSeconds <= 300 {
 		if f, ok := cooldownFinding(r, samples); ok {
 			out = append(out, f)
@@ -216,8 +219,8 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 				} else if gap > candidate {
 					block = "A later idle gap exceeded the candidate. Collect more returns before changing cooldown."
 				}
-				if missed <= int64(c.ReadyWithin)*1000 {
-					block = "The observations do not establish a readiness-objective miss on every cold return."
+				if missed == 0 {
+					block = "A cold return has no measured readiness delay."
 				}
 				if episodes == 1 || missed < r.WaitLowerBoundMillis {
 					r.WaitLowerBoundMillis = missed
@@ -255,7 +258,7 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 			warm, zero = false, false
 		}
 	}
-	if episodes == 0 && (coldActivations < 2 || c.ReadyWithin <= 0) {
+	if episodes == 0 && coldActivations < 2 {
 		return Result{}, false
 	}
 	r.Setting, r.Title, r.Field, r.Original = Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", &c.CooldownSeconds
@@ -265,10 +268,6 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		r.Reason = "The scale-to-zero and readiness sequence is incomplete."
 	}
 	switch {
-	case c.ReadyWithin <= 0 || c.ReadyWithin > 86400:
-		r.Next = "Set the acceptable time from activation to a ready worker."
-	case c.ExtraIdle <= 0 || c.ExtraIdle > 3600:
-		r.Next = "Set the extra idle time the workload can afford per return."
 	case waking:
 		r.Next = "Wait for the current activation to reach readiness."
 	case block != "":
@@ -279,11 +278,12 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		r.Next = "Observe two comparable cold returns and one later confirming return."
 	case longest-shortest > max(c.PollSeconds*2, 5):
 		r.Next = "Idle gaps vary too much for one cooldown. Review a warm minimum if every arrival needs a ready worker."
-	case candidate <= c.CooldownSeconds || candidate-c.CooldownSeconds > c.ExtraIdle:
-		r.Next = fmt.Sprintf("The measured gaps need %ds of cooldown. The configured extra idle-time budget is %ds.", candidate, c.ExtraIdle)
+	case candidate <= c.CooldownSeconds:
+		r.Next = "The current cooldown already covers the observed gaps."
 	default:
 		r.Proposed = pointer(candidate)
-		r.Reason = fmt.Sprintf("Across %d returns, workers stayed unready for at least %s against the %ds readiness objective.", episodes, time.Duration(r.WaitLowerBoundMillis)*time.Millisecond, c.ReadyWithin)
+		r.scoreEpisodes("comparable cold returns with measured readiness delays")
+		r.Reason = fmt.Sprintf("Across %d comparable cold returns, workers stayed unready for at least %s. The proposed cooldown covers those observed idle gaps.", episodes, time.Duration(r.WaitLowerBoundMillis)*time.Millisecond)
 		r.Next = fmt.Sprintf("Keep the last worker warm for up to %ds longer per idle period. Review the extra idle cost.", candidate-c.CooldownSeconds)
 	}
 	return r, true

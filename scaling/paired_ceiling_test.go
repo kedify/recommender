@@ -103,17 +103,19 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
-			c.Exclusive = tc.name != "undeclared Redis cardinality"
 			c.TriggerCount, c.Min, c.Max, c.MaxSafeReplicas = 2, 1, 2, 4
-			c.Driver = &DriverConfig{Signals: []DriverSignal{{Type: "redis", Kind: externalAverage, Target: 10000},
-				{Type: "metrics-api", Kind: externalAverage, Target: 10000, Demand: "work-per-second"}}}
+			c.Driver = &DriverConfig{Signals: []DriverSignal{{Type: "kafka", PartitionBounded: true, Kind: externalAverage, Target: 10000},
+				{Type: "kedify-kafka", PartitionBounded: true, Kind: externalAverage, Target: 10000}}}
+			if tc.name == "undeclared Redis cardinality" {
+				c.Driver.Signals[0].Type = "redis"
+			}
 			if strings.Contains(tc.name, "HTTP") {
 				c.Driver.Signals[0].Type = "kedify-http"
 				if tc.name == "Envoy HTTP confirmed by measured rate" {
 					c.Driver.Signals[0].Type = "kedify-envoy-http"
 				}
 				if tc.name == "queue and idle HTTP" || tc.name == "queue leads busy HTTP" || tc.name == "HTTP cannot resolve queue rounding" || tc.name == "forecast with HTTP as only witness" {
-					c.Driver.Signals[0].Type = "redis"
+					c.Driver.Signals[0].Type = "kafka"
 					c.Driver.Signals[1].Type = "kedify-http"
 				}
 				if strings.Contains(tc.name, "Kafka") {
@@ -125,13 +127,13 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 				c.Driver.Signals[0].Target = 10001
 			}
 			if tc.name == "forecast with historical query" {
-				c.Driver.Signals[1].Demand = ""
+				c.Driver.Signals[1].Type = "metrics-api"
 			}
 			if strings.Contains(tc.name, "forecast") {
 				c.Driver.Signals[0].Type = "kedify-predictive"
 			}
 			if tc.name == "forecast competitor cannot resolve queue rounding" {
-				c.Driver.Signals[0].Type = "redis"
+				c.Driver.Signals[0].Type = "kafka"
 				c.Driver.Signals[1].Type = "kedify-predictive"
 			}
 			if tc.name == "forecast second with intermittent current limit" {
@@ -266,9 +268,6 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 				if r.Field != "spec.maxReplicaCount" || r.Next == "" {
 					t.Fatal(r.Field, r.Next)
 				}
-				if tc.name == "HTTP cannot resolve queue rounding" && !strings.Contains(r.Next, "does not independently establish") {
-					t.Fatal(r.Next)
-				}
 				if tc.want == 0 {
 					if r.Proposed != nil {
 						t.Fatalf("unexpected %d", *r.Proposed)
@@ -391,7 +390,7 @@ func TestObserveAttestsBothExistingHPAReadings(t *testing.T) {
 		if snap.Sample.DriverSelection != 2 {
 			t.Fatal(snap.Sample.DriverSelection)
 		}
-		if budget != (snap.Sample.CeilingTargetVersion == 123 && snap.Sample.CeilingLimitedSince == time.Unix(1000, 0).UnixMilli() && snap.Config.Driver.Signals[1].RequestMilliCPU == 100) {
+		if snap.Sample.CeilingTargetVersion != 123 || snap.Sample.CeilingLimitedSince != time.Unix(1000, 0).UnixMilli() || snap.Config.Driver.Signals[1].RequestMilliCPU != 100 {
 			t.Fatal(budget, snap)
 		}
 	}
@@ -404,7 +403,7 @@ func TestHTTPKafkaPartitionEvidenceCollection(t *testing.T) {
 		bounded                  bool
 	}{
 		{"kedify-http", "kafka", "", 1, true}, {"kedify-http", "kafka", "true", 1, false},
-		{"kedify-kafka", "kedify-envoy-http", "false", 0, true}, {"redis", "kafka", "", 1, false},
+		{"kedify-kafka", "kedify-envoy-http", "false", 0, true}, {"redis", "kafka", "", 1, true},
 	} {
 		t.Run(tc.first+"-"+tc.second+"-"+tc.allowIdle, func(t *testing.T) {
 			so, h := driverPair(t)
@@ -444,5 +443,16 @@ func TestHTTPKafkaPartitionEvidenceCollection(t *testing.T) {
 				t.Fatal(snap.Config.Driver, snap.Sample.DriverSelection)
 			}
 		})
+	}
+}
+
+func TestInvalidCapacityIsDifferentFromOmitted(t *testing.T) {
+	so, h := driverPair(t)
+	for _, raw := range []string{"", "zero", "0", "-2", "99999999999999999999"} {
+		so.Metadata.Annotations = map[string]string{"insights.kedify.io/max-safe-replicas": raw}
+		snap := observeCappedPair(t, so, h, false)
+		if snap.Config.CeilingIssue != "invalid-capacity" || snap.Config.MaxSafeReplicas != 0 {
+			t.Fatal(raw, snap.Config)
+		}
 	}
 }

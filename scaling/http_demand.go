@@ -85,14 +85,14 @@ func confirmHTTP(m *CeilingMetric, window []Sample, replicas int) string {
 
 func possibleHTTPIncrease(snapshot *Snapshot) bool {
 	c, s := snapshot.Config, snapshot.Sample
-	if c.MaxSafeReplicas <= c.Max || s.Issue != "" || !s.controllerMeasured() || !*s.Active || !s.LimitCurrent || s.Limit != "TooManyReplicas" || s.CeilingLimitedSince <= 0 || s.CeilingTargetVersion == 0 || s.CeilingReading == nil || s.Current == nil || s.ControllerDesired == nil {
+	if s.Issue != "" || !s.controllerMeasured() || !*s.Active || !s.LimitCurrent || s.Limit != "TooManyReplicas" || s.CeilingLimitedSince <= 0 || s.CeilingTargetVersion == 0 || s.CeilingReading == nil || s.Current == nil || s.ControllerDesired == nil {
 		return false
 	}
 	if *s.Current != c.Max || *s.Ready != c.Max || *s.Desired != c.Max || *s.Pods != c.Max || *s.ControllerDesired != c.Max {
 		return false
 	}
 	n, ok := c.CeilingMetric.replicas(c.Max, *s.CeilingReading)
-	return ok && n <= c.MaxSafeReplicas && httpCountMatches(c.CeilingMetric, s.HTTPDemand, n)
+	return ok && (c.MaxSafeReplicas == 0 || n <= c.MaxSafeReplicas) && httpCountMatches(c.CeilingMetric, s.HTTPDemand, n)
 }
 
 func httpCountMatches(m *CeilingMetric, d *HTTPDemand, replicas int) bool {

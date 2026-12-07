@@ -24,9 +24,9 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var so object
-			so.Metadata = meta{Name: owner, Namespace: ns, UID: "so", Generation: 1, Annotations: map[string]string{"insights.kedify.io/queue-consumer": "exclusive", "insights.kedify.io/queue-wait-seconds": "30"}}
+			so.Metadata = meta{Name: owner, Namespace: ns, UID: "so", Generation: 1}
 			if tc.name == "class switch" {
-				so.Metadata.Annotations["autoscaling.kedify.io/class"] = "kpa"
+				so.Metadata.Annotations = map[string]string{"autoscaling.kedify.io/class": "kpa"}
 			}
 			so.Spec.ScaleTargetRef = ref{Name: "worker"}
 			so.Spec.Triggers = []trigger{{Type: "redis", Metadata: map[string]string{"listName": "items", "listLength": "2", "activationListLength": "1"}}}

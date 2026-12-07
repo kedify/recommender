@@ -404,18 +404,14 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	c.Max = value(so.Spec.MaxReplicaCount, 100)
 	c.PollSeconds = value(so.Spec.PollingInterval, 30)
 	c.CooldownSeconds = value(so.Spec.CooldownPeriod, 300)
-	c.Exclusive = so.Metadata.Annotations["insights.kedify.io/queue-consumer"] == "exclusive"
 	for k := range so.Metadata.Annotations {
 		if strings.HasPrefix(k, "autoscaling.keda.sh/paused") || k == "autoscaling.keda.sh/force-activation" {
 			return "Activation is overridden on the ScaledObject"
 		}
 	}
-	c.WaitSeconds, _ = strconv.Atoi(so.Metadata.Annotations["insights.kedify.io/queue-wait-seconds"])
 	c.IdleReplicas = so.Spec.IdleReplicaCount
 	c.InitialCooldown = value(so.Spec.InitialCooldownPeriod, 0)
 	c.CooldownExplicit = so.Spec.CooldownPeriod != nil
-	c.ReadyWithin, _ = strconv.Atoi(so.Metadata.Annotations["insights.kedify.io/ready-within-seconds"])
-	c.ExtraIdle, _ = strconv.Atoi(so.Metadata.Annotations["insights.kedify.io/max-extra-idle-seconds"])
 	if value(selected.Spec.MaxReplicas, 0) != c.Max || value(selected.Spec.MinReplicas, 1) != max(c.Min, 1) {
 		return "Generated settings differ from the owner"
 	}
@@ -455,32 +451,37 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 			s.Sample.LimitCurrent = conditionReason(selected.Status.Conditions, "AbleToScale") == "ReadyForNewScale"
 		}
 	}
-	if safe, err := strconv.ParseInt(so.Metadata.Annotations["insights.kedify.io/max-safe-replicas"], 10, 32); err == nil && safe > 0 {
-		c.MaxSafeReplicas = int(safe)
-		c.CeilingMetric = ceilingMetric(so, selected, d)
-		pair := c.TriggerCount == 2 && c.MaxSafeReplicas > c.Max && c.Driver != nil && len(c.Driver.Signals) == 2
-		if pair {
-			for i, t := range so.Spec.Triggers {
-				if isKafkaScaler(t.Type) && isHTTPScaler(so.Spec.Triggers[1-i].Type) {
-					c.Driver.Signals[i].PartitionBounded = partitionCapacityKnown(t)
-				}
-				if t.Type == "cpu" {
-					c.Driver.Signals[i].RequestMilliCPU = cpuRequest(d, t.Metadata["containerName"])
-				}
+	c.CeilingMetric = ceilingMetric(so, selected, d)
+	pair := c.TriggerCount == 2 && c.Driver != nil && len(c.Driver.Signals) == 2
+	if pair {
+		for i, t := range so.Spec.Triggers {
+			if isKafkaScaler(t.Type) {
+				c.Driver.Signals[i].PartitionBounded = partitionCapacityKnown(t)
 			}
-		}
-		if s.Sample.LimitCurrent && s.Sample.Limit == "TooManyReplicas" {
-			if c.CeilingMetric != nil {
-				s.Sample.CeilingReading = c.CeilingMetric.current(selected, c.Owner)
-			}
-			if s.Sample.CeilingReading != nil || (pair && pairProof(so, selected, *s)) {
-				s.Sample.CeilingTargetVersion = targetVersion(d.Metadata.ResourceVersion)
-				s.Sample.CeilingLimitedSince = limitSince(selected.Status.Conditions)
+			if t.Type == "cpu" {
+				c.Driver.Signals[i].RequestMilliCPU = cpuRequest(d, t.Metadata["containerName"])
 			}
 		}
 	}
-	if len(so.Spec.Triggers) == 1 && c.CeilingMetric == nil && (c.MaxSafeReplicas > 0 || !knownExternalScaler(so.Spec.Triggers[0].Type)) {
+	if s.Sample.LimitCurrent && s.Sample.Limit == "TooManyReplicas" {
+		if c.CeilingMetric != nil {
+			s.Sample.CeilingReading = c.CeilingMetric.current(selected, c.Owner)
+		}
+		if s.Sample.CeilingReading != nil || (pair && pairProof(so, selected, *s)) {
+			s.Sample.CeilingTargetVersion = targetVersion(d.Metadata.ResourceVersion)
+			s.Sample.CeilingLimitedSince = limitSince(selected.Status.Conditions)
+		}
+	}
+	if len(so.Spec.Triggers) == 1 && c.CeilingMetric == nil {
 		c.CeilingIssue = ceilingIssue(so)
+	}
+	if raw, set := so.Metadata.Annotations["insights.kedify.io/max-safe-replicas"]; set {
+		safe, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || safe < 1 {
+			c.CeilingIssue = "invalid-capacity"
+		} else {
+			c.MaxSafeReplicas = int(safe)
+		}
 	}
 	if c.RedisExtension {
 		s.Sample.Issue = observeRedis(ctx, read, s, so, selected, d, now)

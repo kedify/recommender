@@ -78,7 +78,7 @@ func TestHTTPReplicaCeilingRoundTrip(t *testing.T) {
 			if tc == "different demand" && !strings.Contains(r.Next, "different replica counts") {
 				t.Fatal(r.Next)
 			}
-			if tc == "above budget" && !strings.Contains(r.Next, "approved ceiling of 3") {
+			if tc == "above budget" && !strings.Contains(r.Next, "owner's limit of 3") {
 				t.Fatal(r.Next)
 			}
 			numeric := tc == "concurrency" || tc == "requestRate"

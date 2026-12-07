@@ -20,7 +20,7 @@ const (
 // External target and readings use Kubernetes milli-units per replica.
 // CPU target and readings are whole percentages of the effective CPU request.
 type CeilingMetric struct {
-	Demand           string `json:"demand,omitempty"`
+	RabbitReady      bool   `json:"rabbitReady,omitempty"`
 	HTTPScaler       string `json:"httpScaler,omitempty"`
 	HTTPMetric       string `json:"httpMetric,omitempty"`
 	PartitionBounded bool   `json:"partitionBounded,omitempty"`
@@ -110,21 +110,9 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 			return nil
 		}
 		if target := metricMilli(x.Target.AverageValue); target > 0 {
-			demand := ""
 			switch {
-			case t.Type == "redis":
-				if so.Metadata.Annotations["insights.kedify.io/queue-consumer"] != "exclusive" && declaredDemand(so, 0, t) != "ready-items" {
-					return nil
-				}
-				demand = "redis-length"
 			case t.Type == "rabbitmq":
-				if !rabbitReady(so, t, x.Metric.Name, target) {
-					return nil
-				}
-				demand = "rabbitmq-ready"
-			case queryMetric(t.Type):
-				demand = declaredDemand(so, 0, t)
-				if demand == "" {
+				if !rabbitReady(t, x.Metric.Name, target) {
 					return nil
 				}
 			case isKafkaScaler(t.Type), isHTTPScaler(t.Type):
@@ -134,7 +122,7 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 			if t.Type != "rabbitmq" && !matchesExternalSettings(so, 0, t, x.Metric.Name, target) {
 				return nil
 			}
-			metric := &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target, Demand: demand, PartitionBounded: isKafkaScaler(t.Type)}
+			metric := &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target, RabbitReady: t.Type == "rabbitmq", PartitionBounded: isKafkaScaler(t.Type)}
 			if isHTTPScaler(t.Type) {
 				metric.HTTPMetric = t.Metadata["scalingMetric"]
 				metric.HTTPScaler = t.Type
@@ -251,11 +239,6 @@ func applyCeiling(r *Result, limited []Sample) {
 		}
 		return
 	}
-	if c.MaxSafeReplicas <= c.Max {
-		r.Next = "Set insights.kedify.io/max-safe-replicas after checking demand, latency, quota and downstream capacity above the current cap."
-		return
-	}
-
 	if c.TriggerCount == 2 {
 		applyPairCeiling(r, window)
 		return
@@ -264,25 +247,18 @@ func applyCeiling(r *Result, limited []Sample) {
 		r.Next = "Numeric ceilings support one or two uncached triggers. Review the HPA selection and all competing targets."
 		return
 	}
-	// Older single-trigger observations supplied the generated name but could
-	// not distinguish a forecast or attest Kafka partition capacity.
-	untyped := m != nil && m.Kind == externalAverage && m.Demand == ""
-	isHTTP := m != nil && (m.HTTPMetric != "" || untyped && strings.HasPrefix(m.Name, "s0-http-"))
+	isHTTP := m != nil && isHTTPScaler(m.HTTPScaler)
 	if isHTTP && m.HTTPScaler != "kedify-http" {
 		r.Next = confirmHTTP(m, window, 0)
 		return
 	}
-	if untyped && strings.HasPrefix(m.Name, "s0-predicted-") {
-		r.Next = "A forecast alone cannot establish measured workload demand."
-		return
-	}
-	if untyped && strings.HasPrefix(m.Name, "s0-kafka-") && !m.PartitionBounded {
-		r.Next = "Verify Kafka partition capacity with a current observation before raising the ceiling."
-		return
-	}
-	if m != nil && m.Kind == externalAverage && !isHTTP && !m.hasMeasuredDemand(c) {
-		r.Next = "Collect a current observation that identifies total work available to this workload and its matching per-worker target."
-		return
+	if m != nil && m.Kind == externalAverage && !isHTTP {
+		readyQueue := m.RabbitReady && strings.HasPrefix(m.Name, "s0-rabbitmq-")
+		boundedLag := m.PartitionBounded && strings.HasPrefix(m.Name, "s0-kafka-")
+		if !readyQueue && !boundedLag {
+			r.Next = "The external metric does not establish work another replica can take."
+			return
+		}
 	}
 	if c.TriggerCount != 1 || m == nil {
 		r.Next = "Verify the uncached per-replica target, Kafka partition capacity or CPU requests. A lone forecast, a fallback or a scaling formula needs independent demand evidence."
@@ -332,8 +308,7 @@ func applyCeiling(r *Result, limited []Sample) {
 		r.Next = "Demand moved in only one direction or stayed flat. Observe a settled window before choosing a ceiling."
 		return
 	}
-	if candidate > c.MaxSafeReplicas {
-		r.Next = fmt.Sprintf("The HPA reading implies %d replicas, above the workload's approved ceiling of %d.", candidate, c.MaxSafeReplicas)
+	if !ceilingPermitted(r, candidate) {
 		return
 	}
 	if isHTTP {
@@ -343,14 +318,27 @@ func applyCeiling(r *Result, limited []Sample) {
 		}
 	}
 	r.Proposed = pointer(candidate)
+	r.scoreCeiling(window)
 	if m.Kind == cpuUtilization {
 		r.Reason = fmt.Sprintf("At %d ready replicas, CPU stayed above the %d%% target and the HPA repeatedly requested at least one more worker.", c.Max, m.Target)
-	} else if m.Demand == "rabbitmq-ready" {
+	} else if m.RabbitReady {
 		r.Reason = fmt.Sprintf("At %d ready replicas, ready messages in the RabbitMQ queue consistently supported %d workers at the configured per-worker target.", c.Max, candidate)
-	} else if validDeclaredDemand(m.Demand) {
-		r.Reason = fmt.Sprintf("At %d ready replicas, the measured total and the owner's per-worker target consistently supported %d workers (%s).", c.Max, candidate, m.Demand)
+		r.Next += " Verify that another worker can consume from this queue in parallel."
 	} else {
 		r.Reason = fmt.Sprintf("At %d ready replicas, the HPA's per-replica metric consistently called for %d workers.", c.Max, candidate)
 	}
-	r.Next = fmt.Sprintf("Raise the ScaledObject maximum to %d, within the approved ceiling of %d. Review demand after the change.", candidate, c.MaxSafeReplicas)
+}
+
+// A missing owner limit allows a reviewable estimate. An explicit limit always binds.
+func ceilingPermitted(r *Result, candidate int) bool {
+	limit := r.Config.MaxSafeReplicas
+	if limit > 0 && candidate > limit {
+		r.Next = fmt.Sprintf("Demand points to %d replicas, above the owner's limit of %d.", candidate, limit)
+		return false
+	}
+	r.Next = "Check downstream capacity, quota and cost before raising the maximum."
+	if limit > 0 {
+		r.Next = fmt.Sprintf("The proposal fits the owner's limit of %d replicas. Review demand after changing the maximum.", limit)
+	}
+	return true
 }

@@ -6,7 +6,7 @@ import (
 )
 
 func genericInput() Input {
-	return Input{Config: Config{ControllerEvidence: true, Namespace: "insights-step2", Owner: "worker", OwnerUID: "owner", Generation: 1, OperatorUID: "op", ControllerKind: "HorizontalPodAutoscaler", ControllerUID: "hpa", Version: "v2.21.0-3", TargetUID: "deployment", Release: "2", Min: 2, Max: 6, PollSeconds: 2, CooldownSeconds: 10, TriggerCount: 1, ReadyWithin: 8, ExtraIdle: 40}}
+	return Input{Config: Config{ControllerEvidence: true, Namespace: "insights-step2", Owner: "worker", OwnerUID: "owner", Generation: 1, OperatorUID: "op", ControllerKind: "HorizontalPodAutoscaler", ControllerUID: "hpa", Version: "v2.21.0-3", TargetUID: "deployment", Release: "2", Min: 2, Max: 6, PollSeconds: 2, CooldownSeconds: 10, TriggerCount: 1}}
 }
 func controllerSample(at int64, active bool, last int64, desired, ready int) Sample {
 	return Sample{At: at * 1000, ReadStart: at * 1000, Active: pointer(active), LastActive: last * 1000, Desired: pointer(desired), Pods: pointer(desired), Ready: pointer(ready), ControllerDesired: pointer(desired)}
@@ -91,18 +91,17 @@ func TestCooldownHoldoutAndTelemetry(t *testing.T) {
 		numeric bool
 	}{
 		{"confirmed", []int{26, 28, 28}, nil, true},
-		{"fractional objective miss", []int{26, 28, 28}, func(in *Input) {
+		{"fractional readiness delay", []int{26, 28, 28}, func(in *Input) {
 			for i := range in.Samples {
 				in.Samples[i].ReadStart -= 5500
 			}
 		}, true},
 		{"long acquisition window", []int{26, 28, 28}, func(in *Input) {
 			for i := range in.Samples {
-				in.Samples[i].ReadStart -= 7000
+				in.Samples[i].ReadStart -= 15000
 			}
 		}, false}, {"no holdout", []int{26, 28}, nil, false}, {"late held out return", []int{26, 28, 42}, nil, false},
-		{"irregular training", []int{16, 30, 26}, nil, false}, {"no budget", []int{26, 28, 28}, func(in *Input) { in.Config.ExtraIdle = 0 }, false},
-		{"budget exceeded", []int{26, 28, 28}, func(in *Input) { in.Config.ExtraIdle = 5 }, false}, {"objective met", []int{26, 28, 28}, func(in *Input) { in.Config.ReadyWithin = 22 }, false},
+		{"irregular training", []int{16, 30, 26}, nil, false},
 		{"changed trigger", []int{26, 28, 28}, func(in *Input) { in.Config.TriggerCount = 2 }, false}, {"interrupted rollout", []int{26, 28, 28}, func(in *Input) { in.Samples[10].ControllerIssue = "Rollout or workload revision is unresolved" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,7 +123,7 @@ func TestCooldownHoldoutAndTelemetry(t *testing.T) {
 				t.Fatalf("numeric %v findings %+v", got, fs)
 			}
 			wantMillis := int64(14000)
-			if tc.name == "fractional objective miss" {
+			if tc.name == "fractional readiness delay" {
 				wantMillis = 8500
 			}
 			if got && (*fs[0].Proposed != 34 || fs[0].Episodes != 3 || fs[0].WaitLowerBoundMillis != wantMillis) {
@@ -159,7 +158,7 @@ func TestQuickReturnAndCoverageGapInvalidateCooldown(t *testing.T) {
 
 func TestCooldownWithUnevenObservationIntervals(t *testing.T) {
 	// Sample the same physical episodes every four or six seconds. The
-	// observed upper bound can shift, but the holdout and idle budget still apply.
+	// observed upper bound can shift, but the holdout and sampling bounds still apply.
 	for _, missing := range []bool{false, true} {
 		in := cooldownHistory([]int{26, 28, 28, 28})
 		var sampled []Sample
@@ -207,5 +206,30 @@ func TestCoarseReturnsExplainMissingCooldownEvidence(t *testing.T) {
 	fs := Findings(in, time.Unix(250, 0))
 	if len(fs) != 1 || fs[0].Setting != Cooldown || fs[0].Episodes != 0 || fs[0].Proposed != nil || fs[0].Next == "" {
 		t.Fatal(fs)
+	}
+}
+
+func TestScoringOnlyForProposedEdits(t *testing.T) {
+	for _, tc := range []struct {
+		gaps []int
+		want int
+	}{
+		{[]int{26, 28}, 0},
+		{[]int{26, 28, 28}, 71},
+		{[]int{26, 28, 28, 26}, 76},
+	} {
+		in := cooldownHistory(tc.gaps)
+		fs := Findings(in, time.UnixMilli(in.Samples[len(in.Samples)-1].At))
+		if len(fs) != 1 {
+			t.Fatal(fs)
+		}
+		r := fs[0]
+		if tc.want == 0 {
+			if r.Confidence != nil || r.ConfidenceReason != "" {
+				t.Fatal(r)
+			}
+		} else if r.Confidence == nil || *r.Confidence != tc.want || r.ConfidenceReason == "" {
+			t.Fatal(r)
+		}
 	}
 }

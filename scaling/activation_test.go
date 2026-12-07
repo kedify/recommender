@@ -10,7 +10,7 @@ import (
 )
 
 func observedQueue() Input {
-	c := Config{Mapped: true, Namespace: "insights-step2", Owner: "queue", OwnerUID: "owner", OperatorUID: "operator", ReplicaSetUID: "rs", Generation: 1, Target: "workers", TargetUID: "deployment", Release: "1", Controller: "keda-hpa-queue", ControllerGeneration: 1, ControllerAPIVersion: "autoscaling/v2", ControllerUID: "hpa", ControllerKind: "HorizontalPodAutoscaler", Version: "v2.21.0-3", Metric: "s0-redis-items", TargetItems: 2, ActivationItems: 1, Min: 0, Max: 2, PollSeconds: 5, CooldownSeconds: 30, WaitSeconds: 30, Exclusive: true}
+	c := Config{Mapped: true, Namespace: "insights-step2", Owner: "queue", OwnerUID: "owner", OperatorUID: "operator", ReplicaSetUID: "rs", Generation: 1, Target: "workers", TargetUID: "deployment", Release: "1", Controller: "keda-hpa-queue", ControllerGeneration: 1, ControllerAPIVersion: "autoscaling/v2", ControllerUID: "hpa", ControllerKind: "HorizontalPodAutoscaler", Version: "v2.21.0-3", Metric: "s0-redis-items", TargetItems: 2, ActivationItems: 1, Min: 0, Max: 2, PollSeconds: 5, CooldownSeconds: 30}
 	in := Input{Config: c}
 	var at int64 = 1700000000000
 	var lastActive int64
@@ -45,8 +45,6 @@ func TestMeasuredQueue(t *testing.T) {
 		"unverified version":   func(in *Input) { in.Config.Version = "2.20" },
 		"KPA":                  func(in *Input) { in.Config.ControllerKind = "KedifyPodAutoscaler" },
 		"unknown denominator":  func(in *Input) { in.Config.Mapped = false },
-		"missing objective":    func(in *Input) { in.Config.WaitSeconds = 0 },
-		"unconfirmed consumer": func(in *Input) { in.Config.Exclusive = false },
 		"healthy default":      func(in *Input) { in.Config.ActivationItems = 0 },
 		"one episode":          func(in *Input) { in.Samples = in.Samples[:15] },
 		"per-replica only": func(in *Input) {

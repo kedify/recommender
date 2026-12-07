@@ -30,8 +30,6 @@ type Config struct {
 	CooldownExplicit   bool           `json:"cooldownExplicit,omitempty"`
 	IdleReplicas       *int           `json:"idleReplicas,omitempty"`
 	InitialCooldown    int            `json:"initialCooldown,omitempty"`
-	ReadyWithin        int            `json:"readyWithinSeconds,omitempty"`
-	ExtraIdle          int            `json:"maxExtraIdleSeconds,omitempty"`
 
 	ControllerGeneration int64  `json:"controllerGeneration,omitempty"`
 	ControllerAPIVersion string `json:"controllerAPIVersion,omitempty"`
@@ -40,37 +38,33 @@ type Config struct {
 	Mapped               bool   `json:"mapped,omitempty"`
 	OperatorUID          string `json:"operatorUID,omitempty"`
 	ReplicaSetUID        string `json:"replicaSetUID,omitempty"`
-	Exclusive            bool   `json:"exclusive"`
-	Namespace            string `json:"namespace"`
-	Owner                string `json:"owner"`
-	OwnerUID             string `json:"ownerUID"`
-	Generation           int64  `json:"generation"`
-	Target               string `json:"target"`
-	TargetUID            string `json:"targetUID"`
-	Release              string `json:"release"`
-	Controller           string `json:"controller"`
-	ControllerUID        string `json:"controllerUID"`
-	ControllerKind       string `json:"controllerKind"`
-	Version              string `json:"version"`
-	Metric               string `json:"metric"`
-	Min                  int    `json:"min"`
-	Max                  int    `json:"max"`
-	PollSeconds          int    `json:"pollSeconds"`
-	CooldownSeconds      int    `json:"cooldownSeconds"`
+
+	Namespace       string `json:"namespace"`
+	Owner           string `json:"owner"`
+	OwnerUID        string `json:"ownerUID"`
+	Generation      int64  `json:"generation"`
+	Target          string `json:"target"`
+	TargetUID       string `json:"targetUID"`
+	Release         string `json:"release"`
+	Controller      string `json:"controller"`
+	ControllerUID   string `json:"controllerUID"`
+	ControllerKind  string `json:"controllerKind"`
+	Version         string `json:"version"`
+	Metric          string `json:"metric"`
+	Min             int    `json:"min"`
+	Max             int    `json:"max"`
+	PollSeconds     int    `json:"pollSeconds"`
+	CooldownSeconds int    `json:"cooldownSeconds"`
 	// Nil denotes the cluster controller setting, whose value may not be observable.
 	ScaleDownSeconds *int `json:"scaleDownSeconds,omitempty"`
 	ScaleUpSeconds   *int `json:"scaleUpSeconds,omitempty"`
 	TargetItems      int  `json:"targetItems"`
 	ActivationItems  int  `json:"activationItems"`
-	WaitSeconds      int  `json:"waitSeconds"`
 }
 
-// RedisActivationMaxGap is the largest sample gap accepted for this queue wait objective.
+// RedisActivationMaxGap bounds observation gaps using the configured polling cadence.
 func (c Config) RedisActivationMaxGap() time.Duration {
-	if c.WaitSeconds <= 0 || c.WaitSeconds > 86400 {
-		return 0
-	}
-	return min(MaxGap, max(10*time.Second, time.Duration(c.WaitSeconds)*time.Second/2))
+	return min(MaxGap, max(10*time.Second, 2*time.Duration(c.PollSeconds)*time.Second))
 }
 
 type Sample struct {
@@ -107,6 +101,8 @@ type Input struct {
 }
 
 type Result struct {
+	Confidence           *int           `json:"confidence,omitempty"`
+	ConfidenceReason     string         `json:"confidenceReason,omitempty"`
 	DriverHistory        []DriverPeriod `json:"driverHistory,omitempty"`
 	WaitLowerBoundMillis int64          `json:"waitLowerBoundMillis,omitempty"`
 	Setting              string         `json:"setting,omitempty"`
@@ -184,17 +180,7 @@ func Evaluate(in Input, at time.Time) Result {
 		r.Next = "Inspect the queue against its current activation and scaling targets."
 		return r
 	}
-	if !c.Exclusive {
-		r.Reason = "Queue consumer ownership is unconfirmed"
-		r.Next = "Confirm the target is the only consumer of this queue."
-		return r
-	}
 	maxGap := c.RedisActivationMaxGap().Milliseconds()
-	if maxGap == 0 {
-		r.Reason = "Queue wait objective is missing"
-		r.Next = "Set the acceptable queue wait in seconds."
-		return r
-	}
 	// A complete cold start begins at verified empty/zero, remains at a raw
 	// singleton while inactive, then recovers with a ready worker and drains.
 	// A long incident counts once. Broken coverage discards the partial episode.
@@ -241,7 +227,7 @@ func Evaluate(in Input, at time.Time) Result {
 			lastSingleton = min(s.ReadStart, s.RawAt) - clockSkew.Milliseconds()
 			// Source precision and bounded clock skew cannot contribute to the proof.
 			wait = (min(s.ReadStart, s.RawAt) - start - 2*clockSkew.Milliseconds()) / 1000
-			qualified = wait > int64(c.WaitSeconds) && wait >= 2*int64(c.PollSeconds)
+			qualified = wait >= 2*int64(c.PollSeconds)
 			continue
 		}
 		if !qualified {
@@ -255,10 +241,6 @@ func Evaluate(in Input, at time.Time) Result {
 		}
 		if !responded && *s.Ready > 0 && *s.Desired > 0 && s.LastActive > initialActive && s.LastActive >= lastSingleton && s.LastActive <= s.At+clockSkew.Milliseconds() {
 			wake = (s.At - lastSingleton + 999) / 1000
-			if wake+int64(c.PollSeconds) > int64(c.WaitSeconds) {
-				reset()
-				continue
-			}
 			responded = true
 		}
 		if *s.Raw == 0 && responded {
@@ -285,8 +267,9 @@ func Evaluate(in Input, at time.Time) Result {
 		return r
 	}
 	r.Proposed = pointer(0)
+	r.scoreEpisodes("singleton waits followed by activation and drain")
 	r.Reason = fmt.Sprintf("One item stayed queued with zero workers for at least %ds in %d cold starts.", r.WaitLowerBoundSeconds, r.Episodes)
-	r.Next = fmt.Sprintf("Wake on one item. Workers became ready within %ds in the measured bursts. Singleton arrivals can start workers more often.", r.WakeUpperBoundSeconds)
+	r.Next = fmt.Sprintf("To wake this workload on one item, lower the threshold to zero. Readiness followed within %ds in the observed bursts. A persistent item can keep a worker running.", r.WakeUpperBoundSeconds)
 	return r
 }
 

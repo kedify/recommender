@@ -52,6 +52,10 @@ func (h *HTTPSampler) CollectWithInventory(ctx context.Context, inventory, live 
 		if m == nil || !isHTTPScaler(m.HTTPScaler) || s.Config.TriggerCount != 1 {
 			continue
 		}
+		if s.Config.CeilingIssue == "invalid-capacity" || (s.Config.MaxSafeReplicas == 0 &&
+			(!s.Sample.LimitCurrent || s.Sample.Limit != "TooManyReplicas" || s.Sample.CeilingReading == nil)) {
+			continue
+		}
 		key := s.Config.Namespace + "/" + s.Config.Owner
 		selected[key] = s
 		query.Add("route", key)
