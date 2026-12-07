@@ -56,9 +56,6 @@ func controllerFindings(in Input, at time.Time) []Result {
 		}
 	}
 	r.Points = controllerPoints(samples)
-	if c.CeilingMetric != nil && c.CeilingMetric.HTTPScaler != "" {
-		r.Points = httpChartPoints(samples)
-	}
 	if r.To <= 0 || r.To > at.UnixMilli() || at.UnixMilli()-r.To > Freshness.Milliseconds() {
 		return hold("Controller observations are stale", "Check the Agent collection interval and latest observation.")
 	}
@@ -126,6 +123,7 @@ func controllerFindings(in Input, at time.Time) []Result {
 	}
 	if len(out) == 0 && c.CeilingMetric != nil && c.CeilingMetric.HTTPScaler != "" && r.Latest.HTTPDemand != nil {
 		r.Title = "HTTP demand"
+		r.Points = httpChartPoints(samples)
 		r.Reason = r.Latest.HTTPDemand.Summary()
 		r.Next = "No sustained replica ceiling was observed."
 		out = append(out, r)
