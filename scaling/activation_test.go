@@ -165,10 +165,12 @@ func TestCPUImpact(t *testing.T) {
 }
 func TestOnlyScaledObjectSeeds(t *testing.T) {
 	var paths []string
-	_, err := Collect(context.Background(), func(_ context.Context, path string, out any) error {
+	snaps, err := Collect(context.Background(), func(_ context.Context, path string, out any) error {
 		paths = append(paths, path)
 		if strings.Contains(path, "scaledobjects?") {
-			out.(*list[object]).Items = []object{{Metadata: meta{Name: "worker", UID: "owner"}}}
+			owner := object{Metadata: meta{Name: "worker", Namespace: "insights-step2", UID: "owner"}}
+			owner.Spec.ScaleTargetRef = ref{APIVersion: "batch/v1", Kind: "Job", Name: "batch"}
+			out.(*list[object]).Items = []object{owner}
 			return nil
 		}
 		if strings.Contains(path, "/jobs") || strings.Contains(path, "/pods") {
@@ -176,8 +178,8 @@ func TestOnlyScaledObjectSeeds(t *testing.T) {
 		}
 		return nil
 	}, "insights-step2", "", "keda", time.Now)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(snaps) != 1 || snaps[0].Sample.ControllerIssue != "Target is deleted or unsupported" {
+		t.Fatal(snaps, err)
 	}
 	for _, p := range paths {
 		if strings.Contains(p, "scaledjob") || strings.Contains(p, "/jobs") || strings.Contains(p, "/pods") {

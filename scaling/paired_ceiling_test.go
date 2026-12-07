@@ -90,8 +90,8 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		{"forecast with CPU inside tolerance", 0},
 		{"idle trigger takes over", 4},
 		{"unknown CPU denominator", 0},
-		{"stabilized forecast first", -1},
-		{"stabilized forecast second", -1},
+		{"forecast first with intermittent current limit", -1},
+		{"forecast second with intermittent current limit", -1},
 		{"gap between fresh readings", -1},
 		{"three triggers", 0},
 		{"two CPU inputs", 0},
@@ -122,7 +122,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 			if strings.Contains(tc.name, "forecast") {
 				c.Driver.Signals[0].Type = "kedify-predictive"
 			}
-			if tc.name == "stabilized forecast second" {
+			if tc.name == "forecast second with intermittent current limit" {
 				c.Driver.Signals[0], c.Driver.Signals[1] = c.Driver.Signals[1], c.Driver.Signals[0]
 			}
 			if strings.Contains(tc.name, "CPU") {
@@ -160,7 +160,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 					w = 15500 + int64(i%2)*100
 				case "tie", "corroborated forecast", "HTTP confirmed by measured rate", "Envoy HTTP confirmed by measured rate", "forecast with HTTP as only witness", "HTTP with historical Kafka", "HTTP with partition-bounded Kafka":
 					w = v
-				case "stabilized forecast first", "stabilized forecast second":
+				case "forecast first with intermittent current limit", "forecast second with intermittent current limit":
 					// The five-minute scale-down history can keep the HPA capped after
 					// both current readings have returned inside its tolerance.
 					v, w = 10200+int64(i%2)*200, 10500+int64(i%2)*200
@@ -168,7 +168,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 					if s.LimitCurrent {
 						v = 12500
 					}
-					if tc.name == "stabilized forecast second" {
+					if tc.name == "forecast second with intermittent current limit" {
 						v, w = w, v
 						if s.LimitCurrent {
 							s.DriverSelection = 2
