@@ -20,6 +20,7 @@ const (
 // External target and readings use Kubernetes milli-units per replica.
 // CPU target and readings are whole percentages of the effective CPU request.
 type CeilingMetric struct {
+	Demand           string `json:"demand,omitempty"`
 	HTTPScaler       string `json:"httpScaler,omitempty"`
 	HTTPMetric       string `json:"httpMetric,omitempty"`
 	PartitionBounded bool   `json:"partitionBounded,omitempty"`
@@ -109,13 +110,31 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 			return nil
 		}
 		if target := metricMilli(x.Target.AverageValue); target > 0 {
-			switch t.Type {
-			case "redis", "metrics-api", "kedify-http", "kedify-envoy-http", "kedify-otel", "kedify-kafka", "kafka":
-				if !matchesExternalSettings(so, 0, t, x.Metric.Name, target) {
+			demand := ""
+			switch {
+			case t.Type == "redis":
+				if so.Metadata.Annotations["insights.kedify.io/queue-consumer"] != "exclusive" && declaredDemand(so, 0, t) != "ready-items" {
 					return nil
 				}
+				demand = "redis-length"
+			case t.Type == "rabbitmq":
+				if !rabbitReady(so, t, x.Metric.Name, target) {
+					return nil
+				}
+				demand = "rabbitmq-ready"
+			case queryMetric(t.Type):
+				demand = declaredDemand(so, 0, t)
+				if demand == "" {
+					return nil
+				}
+			case isKafkaScaler(t.Type), isHTTPScaler(t.Type):
+			default:
+				return nil
 			}
-			metric := &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target, PartitionBounded: isKafkaScaler(t.Type)}
+			if t.Type != "rabbitmq" && !matchesExternalSettings(so, 0, t, x.Metric.Name, target) {
+				return nil
+			}
+			metric := &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target, Demand: demand, PartitionBounded: isKafkaScaler(t.Type)}
 			if isHTTPScaler(t.Type) {
 				metric.HTTPMetric = t.Metadata["scalingMetric"]
 				metric.HTTPScaler = t.Type
@@ -225,6 +244,13 @@ func applyCeiling(r *Result, limited []Sample) {
 	if m != nil && isHTTPScaler(m.HTTPScaler) {
 		r.Points = httpChartPoints(window)
 	}
+	if c.CeilingIssue != "" {
+		r.Next = ceilingAdvice[c.CeilingIssue]
+		if r.Next == "" {
+			r.Next = "Collect a current supported demand observation before choosing a maximum."
+		}
+		return
+	}
 	if c.MaxSafeReplicas <= c.Max {
 		r.Next = "Set insights.kedify.io/max-safe-replicas after checking demand, latency, quota and downstream capacity above the current cap."
 		return
@@ -251,6 +277,10 @@ func applyCeiling(r *Result, limited []Sample) {
 	}
 	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-kafka-") && !m.PartitionBounded {
 		r.Next = "Verify Kafka partition capacity with a current observation before raising the ceiling."
+		return
+	}
+	if m != nil && m.Kind == externalAverage && !isHTTP && !m.hasMeasuredDemand(c) {
+		r.Next = "Collect a current observation that identifies total work available to this workload and its matching per-worker target."
 		return
 	}
 	if c.TriggerCount != 1 || m == nil {
@@ -314,6 +344,10 @@ func applyCeiling(r *Result, limited []Sample) {
 	r.Proposed = pointer(candidate)
 	if m.Kind == cpuUtilization {
 		r.Reason = fmt.Sprintf("At %d ready replicas, CPU stayed above the %d%% target and the HPA repeatedly requested at least one more worker.", c.Max, m.Target)
+	} else if m.Demand == "rabbitmq-ready" {
+		r.Reason = fmt.Sprintf("At %d ready replicas, ready messages in the RabbitMQ queue consistently supported %d workers at the configured per-worker target.", c.Max, candidate)
+	} else if validDeclaredDemand(m.Demand) {
+		r.Reason = fmt.Sprintf("At %d ready replicas, the measured total and the owner's per-worker target consistently supported %d workers (%s).", c.Max, candidate, m.Demand)
 	} else {
 		r.Reason = fmt.Sprintf("At %d ready replicas, the HPA's per-replica metric consistently called for %d workers.", c.Max, candidate)
 	}

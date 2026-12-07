@@ -70,6 +70,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		{"HTTP with partition-bounded Kafka", 4},
 		{"uncorroborated forecast", 0},
 		{"corroborated forecast", 4},
+		{"forecast with historical query", 0},
 		{"forecast with a quieter sibling in the same band", 0},
 		{"alternating leaders", 4},
 		{"tie", 4},
@@ -101,7 +102,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 			c := &in.Config
 			c.TriggerCount, c.Min, c.Max, c.MaxSafeReplicas = 2, 1, 2, 4
 			c.Driver = &DriverConfig{Signals: []DriverSignal{{Type: "redis", Kind: externalAverage, Target: 10000},
-				{Type: "metrics-api", Kind: externalAverage, Target: 10000}}}
+				{Type: "metrics-api", Kind: externalAverage, Target: 10000, Demand: "work-per-second"}}}
 			if strings.Contains(tc.name, "HTTP") {
 				c.Driver.Signals[0].Type = "kedify-http"
 				if tc.name == "Envoy HTTP confirmed by measured rate" {
@@ -118,6 +119,9 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 			}
 			if tc.name == "HTTP cannot resolve queue rounding" {
 				c.Driver.Signals[0].Target = 10001
+			}
+			if tc.name == "forecast with historical query" {
+				c.Driver.Signals[1].Demand = ""
 			}
 			if strings.Contains(tc.name, "forecast") {
 				c.Driver.Signals[0].Type = "kedify-predictive"
@@ -158,7 +162,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 					v, w = 15002, 15500
 				case "forecast with a quieter sibling in the same band", "HTTP with quieter measured demand", "queue leads busy HTTP":
 					w = 15500 + int64(i%2)*100
-				case "tie", "corroborated forecast", "HTTP confirmed by measured rate", "Envoy HTTP confirmed by measured rate", "forecast with HTTP as only witness", "HTTP with historical Kafka", "HTTP with partition-bounded Kafka":
+				case "tie", "corroborated forecast", "forecast with historical query", "HTTP confirmed by measured rate", "Envoy HTTP confirmed by measured rate", "forecast with HTTP as only witness", "HTTP with historical Kafka", "HTTP with partition-bounded Kafka":
 					w = v
 				case "forecast first with intermittent current limit", "forecast second with intermittent current limit":
 					// The five-minute scale-down history can keep the HPA capped after

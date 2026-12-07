@@ -14,6 +14,9 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 		return false
 	}
 	selected := s.DriverSelection - 1
+	if !pairDemandKnown(c, s) {
+		return false
+	}
 	for i, signal := range c.Driver.Signals {
 		t := so.Spec.Triggers[i]
 		switch signal.Kind {
@@ -37,6 +40,27 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 		}
 	}
 	return true
+}
+
+// Do not attest a sample to older consumers if an undeclared query
+// supplies the winning count, corroborates it or resolves its rounding.
+func pairDemandKnown(c Config, s Sample) bool {
+	selected := s.DriverSelection - 1
+	leader, other := c.Driver.Signals[selected], c.Driver.Signals[1-selected]
+	if queryMetric(leader.Type) && !validDeclaredDemand(leader.Demand) {
+		return false
+	}
+	if !queryMetric(other.Type) || validDeclaredDemand(other.Demand) {
+		return true
+	}
+	if needsMeasuredPeer(leader.Type) {
+		return false
+	}
+	if leader.Kind != externalAverage {
+		return true
+	}
+	low, high, ok := externalBand(c.Max, *s.DriverReadings[selected], leader.Target)
+	return ok && low == high
 }
 
 // A high-error forecast can return a fixed substitute. Only accept a forecast
@@ -175,6 +199,10 @@ func applyPairCeiling(r *Result, window []Sample) {
 	leastSelectedPressure := math.Inf(1)
 	var greatestMeasured float64
 	for i, s := range window {
+		if driverIndex(c.Driver, s) != 0 && !pairDemandKnown(c, s) {
+			r.Next = queryHold
+			return
+		}
 		if !stableCeilingSample(c, s, window[0]) || driverIndex(c.Driver, s) == 0 {
 			r.Next = "Verify both fresh HPA readings, a stable Deployment and uninterrupted maximum pressure. Check CPU requests, forecast fallback and Kafka idle-consumer settings."
 			return

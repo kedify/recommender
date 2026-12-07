@@ -36,6 +36,8 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 	for _, cpu := range []bool{false, true} {
 		var so object
 		so.Metadata.Name = "worker"
+		so.Metadata.Generation = 1
+		so.Metadata.Annotations = map[string]string{"insights.kedify.io/demand-0": "1:ready-items"}
 		var h controller
 		var d deployment
 		if err := json.Unmarshal([]byte(`{"spec":{"template":{"spec":{"containers":[{"name":"worker","resources":{"requests":{"cpu":"100m"}}}]}}}}`), &d); err != nil {
@@ -100,13 +102,19 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 }
 
 func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
-	for _, mode := range []string{"numeric", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
+	for _, mode := range []string{"numeric", "legacy rabbit ratio", "legacy untyped query", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
 		t.Run(mode, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
 			c.Max = 4
 			c.MaxSafeReplicas = 7
-			c.CeilingMetric = &CeilingMetric{Kind: externalAverage, Name: "s0-metric-api-depth", Target: 10000}
+			c.CeilingMetric = &CeilingMetric{Kind: externalAverage, Name: "s0-metric-api-depth", Target: 10000, Demand: "ready-items"}
+			if mode == "legacy rabbit ratio" || mode == "legacy untyped query" {
+				c.CeilingMetric.Demand = ""
+			}
+			if mode == "legacy rabbit ratio" {
+				c.CeilingMetric.Name = "s0-rabbitmq-work"
+			}
 			if mode == "cpu numeric" || mode == "cpu larger" {
 				c.CeilingMetric = &CeilingMetric{Kind: cpuUtilization, Name: "cpu", Target: 50, RequestMilliCPU: 100}
 			}

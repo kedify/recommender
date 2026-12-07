@@ -478,3 +478,11 @@ as specified in `go.mod`.
 Run `GOTOOLCHAIN=go1.27.4 go test ./...` and
 `GOTOOLCHAIN=go1.27.4 make lint` to validate changes. The lint version in the
 Makefile follows the CI pin.
+
+### External demand for ScaledObject replica ceilings
+
+For a query-backed trigger, the workload owner can declare what its **returned total** measures. On the ScaledObject, set `insights.kedify.io/demand-<zero-based trigger index>` to `<metadata.generation>:ready-items` or `<metadata.generation>:work-per-second`. For example, `insights.kedify.io/demand-0: "3:ready-items"` applies to the first trigger at generation 3. Renew the declaration after checking a changed spec. Remove it if the external source changes meaning.
+
+Declare ready items only when more replicas of this workload can claim them in parallel. Declare work per second only for a current workload-wide measured rate and a target in the same units per worker. Check scope, freshness and missing-data behavior at the source. A ratio, cumulative counter, per-worker average, forecast or filled sample needs separate demand evidence. The owner also supplies `insights.kedify.io/max-safe-replicas` after checking quota, downstream capacity and cost.
+
+The single RabbitMQ case requires an explicit HTTP `QueueLength` target with `excludeUnacknowledged: "true"`, one literal queue and a ready-items declaration. The Prometheus case accepts one bare metric name with `ignoreNullValues: "false"`. Metrics API endpoint aggregation and clamped Kedify OTel readings keep the investigation open. The collector uses the trigger and HPA it already reads. Only the normalized units or reason enter the saved configuration.

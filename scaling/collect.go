@@ -479,6 +479,9 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 			}
 		}
 	}
+	if len(so.Spec.Triggers) == 1 && c.CeilingMetric == nil && (c.MaxSafeReplicas > 0 || !knownExternalScaler(so.Spec.Triggers[0].Type)) {
+		c.CeilingIssue = ceilingIssue(so)
+	}
 	if c.RedisExtension {
 		s.Sample.Issue = observeRedis(ctx, read, s, so, selected, d, now)
 		return s.Sample.ControllerIssue
