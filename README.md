@@ -485,4 +485,6 @@ For a query-backed trigger, the workload owner can declare what its **returned t
 
 Declare ready items only when more replicas of this workload can claim them in parallel. Declare work per second only for a current workload-wide measured rate and a target in the same units per worker. Check scope, freshness and missing-data behavior at the source. A ratio, cumulative counter, per-worker average, forecast or filled sample needs separate demand evidence. The owner also supplies `insights.kedify.io/max-safe-replicas` after checking quota, downstream capacity and cost.
 
+For Redis, use the existing `insights.kedify.io/queue-consumer: "exclusive"` declaration only when this workload is the sole consumer of the named queue and its depth represents waiting work. For a shared or otherwise ambiguous key, verify the specific trigger before declaring `ready-items`.
+
 The single RabbitMQ case requires an explicit HTTP `QueueLength` target with `excludeUnacknowledged: "true"`, one literal queue and a ready-items declaration. The Prometheus case accepts one bare metric name with `ignoreNullValues: "false"`. Metrics API endpoint aggregation and clamped Kedify OTel readings keep the investigation open. The collector uses the trigger and HPA it already reads. Only the normalized units or reason enter the saved configuration.

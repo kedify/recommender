@@ -174,3 +174,65 @@ func TestPairProofWithholdsUnverifiedSourceFromEarlierReaders(t *testing.T) {
 		})
 	}
 }
+
+func TestReservedMetricNamesDoNotCarryAQueryDeclaration(t *testing.T) {
+	for _, tc := range []struct {
+		kind, name string
+		meta       map[string]string
+	}{
+		{"kafka", "s0-kafka-orders", map[string]string{"topic": "orders", "lagThreshold": "10"}},
+		{"kedify-predictive", "s0-predicted-orders", map[string]string{"modelName": "orders", "targetValue": "10"}},
+		{"kedify-http", "s0-http-lab_002Fworker", map[string]string{"scalingMetric": "requestRate", "targetValue": "10"}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			so, h := driverPair(t)
+			so.Metadata.Namespace, so.Metadata.Generation = "lab", 1
+			so.Metadata.Annotations = map[string]string{"insights.kedify.io/demand-0": "1:ready-items"}
+			so.Spec.Triggers = []trigger{{Type: tc.kind, Metadata: tc.meta}}
+			so.Status.ExternalMetricNames = []string{tc.name}
+			h.Spec.Metrics = h.Spec.Metrics[1:]
+			h.Spec.Metrics[0].External.Metric.Name = tc.name
+			m := ceilingMetric(so, h, deployment{})
+			if tc.kind == "kedify-predictive" {
+				if m != nil {
+					t.Fatal("forecast became measured demand")
+				}
+			} else if m == nil || m.Demand != "" {
+				t.Fatal(m)
+			}
+			for _, d := range []string{"ready-items", "unknown"} {
+				if (CeilingMetric{Name: tc.name, Demand: d}).hasMeasuredDemand(Config{Namespace: "lab", Owner: "worker"}) {
+					t.Fatal("query declaration matched an unrelated generated name", d)
+				}
+			}
+		})
+	}
+}
+
+func TestPairedCompetitorEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		leader, peer    string
+		reading, target int64
+		bounded         bool
+		units           string
+		want            bool
+	}{
+		{"redis", "kafka", 15002, 10001, false, "", false},
+		{"redis", "kafka", 15002, 10001, true, "", true},
+		{"kedify-predictive", "redis", 17000, 10000, false, "", false},
+		{"kedify-predictive", "redis", 17000, 10000, false, "ready-items", true},
+		{"kedify-http", "redis", 17000, 10000, false, "", false},
+		{"kubernetes-workload", "redis", 17000, 10000, false, "ready-items", false},
+	} {
+		so, h := driverPair(t)
+		so.Spec.Triggers = []trigger{{Type: tc.leader}, {Type: tc.peer}}
+		cfg := Config{Max: 2, Driver: &DriverConfig{Signals: []DriverSignal{
+			{Type: tc.leader, Kind: externalAverage, Target: tc.target, Demand: "ready-items"},
+			{Type: tc.peer, Kind: externalAverage, Target: 10000, Demand: tc.units, PartitionBounded: tc.bounded},
+		}}}
+		s := Sample{Current: pointer(2), DriverSelection: 1, DriverReadings: []*int64{pointer(tc.reading), pointer(int64(15500))}}
+		if got := pairProof(so, h, Snapshot{Config: cfg, Sample: s}); got != tc.want {
+			t.Fatal(tc, got)
+		}
+	}
+}
