@@ -15,6 +15,7 @@ func TestScalerMappingMatchesEffectiveNameAndTarget(t *testing.T) {
 		metadata   map[string]string
 		target     int64
 	}{
+		{"redis", "s1-redis-orders-west", map[string]string{"listName": "orders:west", "activationListLength": "1"}, 5000},
 		{"kedify-http", "s1-http-lab_002Fworker", map[string]string{"scalingMetric": "requestRate"}, 100000},
 		{"kedify-envoy-http", "s1-http-lab_002Fworker", map[string]string{"scalingMetric": "concurrency", "targetValue": "5"}, 5000},
 		{"kedify-otel", "s1-lab-worker", map[string]string{"targetValue": "2.5", "clampMax": "90"}, 2500},
