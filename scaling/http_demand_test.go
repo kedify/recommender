@@ -94,10 +94,16 @@ func TestSumHTTPRequiresDistinctMatchedSources(t *testing.T) {
 	}
 	rs[0].Pod = "p2"
 	d = sum()
-	if d.Verified || *d.InFlight != 0 {
+	if d != nil {
 		t.Fatal(d)
 	}
 	rs[0].Pod = "p1"
+	saved := rs[0].Rows
+	rs[0].Rows = nil
+	if sum() != nil {
+		t.Fatal("missing row published a partial total")
+	}
+	rs[0].Rows = saved
 	rs[0].Rows[0].UID = "new"
 	if sum() != nil {
 		t.Fatal("mixed route epochs")

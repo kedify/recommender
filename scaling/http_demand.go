@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 )
 
@@ -110,7 +111,7 @@ func (d *HTTPDemand) Summary() string {
 	if !d.measured() {
 		return "Paired HTTP measurements unavailable."
 	}
-	return fmt.Sprintf("%.3g requests per %s bucket (%s window), %d in flight.", *d.Rate, time.Duration(d.BucketMS)*time.Millisecond, time.Duration(d.WindowMS)*time.Millisecond, *d.InFlight)
+	return fmt.Sprintf("%s requests per %s bucket (%s window), %d in flight.", strconv.FormatFloat(math.Round(*d.Rate*1000)/1000, 'f', -1, 64), time.Duration(d.BucketMS)*time.Millisecond, time.Duration(d.WindowMS)*time.Millisecond, *d.InFlight)
 }
 
 func httpChartPoints(samples []Sample) []Sample {
@@ -119,6 +120,9 @@ func httpChartPoints(samples []Sample) []Sample {
 		if s.HTTPDemand != nil {
 			points = append(points, s)
 		}
+	}
+	if len(points) == 0 {
+		return controllerPoints(samples)
 	}
 	return controllerPoints(points)
 }

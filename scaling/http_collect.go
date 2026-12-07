@@ -177,8 +177,7 @@ func sumHTTP(key string, c Config, pods []HTTPPod, responses []httpResponse, sta
 	peers := map[string]string{}
 	for i, resp := range responses {
 		if resp.Pod != pods[i].Name || resp.At <= 0 || resp.At < now-10000 || resp.At > now+5000 {
-			d.Verified = false
-			continue
+			return nil
 		}
 		var row *httpRow
 		for j := range resp.Rows {
@@ -190,8 +189,7 @@ func sumHTTP(key string, c Config, pods []HTTPPod, responses []httpResponse, sta
 			}
 		}
 		if row == nil {
-			d.Verified = false
-			continue
+			return nil
 		}
 		r := row
 		if r.UID == "" || r.OwnerUID != c.OwnerUID || r.Generation <= 0 || r.Mode != m.HTTPMetric || r.Target <= 0 || r.Target > maxExactMetric/1000 || r.Target*1000 != m.Target {
