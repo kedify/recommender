@@ -628,6 +628,10 @@ func observePods(ctx context.Context, read Reader, s *Snapshot, d deployment) st
 		case "True":
 			ready++
 		case "False":
+		case "":
+			if pod.Status.Phase != "Pending" {
+				return "Pod readiness is changing"
+			}
 		default:
 			return "Pod readiness is changing"
 		}

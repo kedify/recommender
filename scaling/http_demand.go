@@ -60,7 +60,13 @@ func confirmHTTP(m *CeilingMetric, window []Sample, replicas int) string {
 		if d == nil {
 			continue
 		} // Collection may be slower than the controller scrape.
-		if !d.measured() || !d.Verified || len(d.SourceID) != 32 || d.At < s.At-10000 || d.At > s.At+10000 {
+		if !d.measured() || len(d.SourceID) != 32 || d.At < s.At-10000 || d.At > s.At+10000 {
+			return "Collect fresh request rate and in-flight requests from every serving interceptor."
+		}
+		if !httpCountMatches(m, d, replicas) {
+			return "The reported HTTP demand and HPA readings imply different replica counts. Verify coverage and observe another steady period."
+		}
+		if !d.Verified {
 			return "Collect fresh request rate and in-flight requests from every serving interceptor."
 		}
 		if first == 0 {
@@ -70,9 +76,6 @@ func confirmHTTP(m *CeilingMetric, window []Sample, replicas int) string {
 			return "Observe the same complete interceptor fleet and route throughout the capped window."
 		}
 		last = d.At
-		if !httpCountMatches(m, d, replicas) {
-			return "The selected HTTP demand and HPA readings imply different replica counts. Observe another steady period."
-		}
 	}
 	if first == 0 || first-window[0].At > MaxGap.Milliseconds() || window[len(window)-1].At-last > MaxGap.Milliseconds() || last-first < 4*time.Minute.Milliseconds() || last-first < source.WindowMS+source.BucketMS {
 		return "Collect both HTTP readings across a complete rate window and five minutes of capped traffic."

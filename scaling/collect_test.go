@@ -18,6 +18,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 		{"scaler error", "Trigger reports scaler errors"}, {"fallback", "Controller is unhealthy, paused or in fallback"},
 		{"standalone", "Missing or competing autoscaler owner"}, {"second writer", "Missing or competing autoscaler owner"}, {"another owner", "Multiple ScaledObjects target this workload"},
 		{"KPA", "Verify the KPA version and effective defaults"}, {"class switch", "Requested and generated controller classes differ"}, {"canary", "Overlapping rollout or terminating Pods"},
+		{"pending pod", ""}, {"running pod missing readiness", "Pod readiness is changing"},
 		{"target deleted", "Workload target is missing or unreadable"}, {"partial inventory", "Controller inventory is incomplete"},
 		{"stale owner", "ScaledObject changed during observation"}, {"multi-trigger error", triggerErrorIssue}, {"partial trigger error", triggerErrorIssue},
 	} {
@@ -104,12 +105,25 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 					if tc.name == "target deleted" {
 						return ErrNotFound
 					}
+					if tc.name == "pending pod" || tc.name == "running pod missing readiness" {
+						return json.Unmarshal([]byte(`{"metadata":{"uid":"deploy","generation":1,"annotations":{"deployment.kubernetes.io/revision":"4"}},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"worker"}}},"status":{"observedGeneration":1,"replicas":1,"updatedReplicas":1}}`), out)
+					}
 					return json.Unmarshal([]byte(`{"metadata":{"uid":"deploy","generation":1,"annotations":{"deployment.kubernetes.io/revision":"4"}},"spec":{"replicas":0,"selector":{"matchLabels":{"app":"worker"}}},"status":{"observedGeneration":1}}`), out)
 				case strings.Contains(p, "replicasets?"):
 					return json.Unmarshal([]byte(`{"items":[{"metadata":{"uid":"rs","annotations":{"deployment.kubernetes.io/revision":"4"},"ownerReferences":[{"apiVersion":"apps/v1","kind":"Deployment","name":"worker","uid":"deploy","controller":true}]}}]}`), out)
 				case strings.Contains(p, "pods?"):
 					if tc.name == "canary" {
 						return json.Unmarshal([]byte(`{"items":[{"metadata":{"ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"canary","uid":"other","controller":true}]}}]}`), out)
+					}
+					if tc.name == "pending pod" || tc.name == "running pod missing readiness" {
+						var pod member
+						pod.Metadata.OwnerReferences = []ownerRef{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "worker", UID: "rs", Controller: true}}
+						pod.Status.Phase = "Pending"
+						if tc.name == "running pod missing readiness" {
+							pod.Status.Phase = "Running"
+						}
+						data = list[member]{Items: []member{pod}}
+						break
 					}
 					data = list[member]{}
 				case strings.Contains(p, "external.metrics.k8s.io"):

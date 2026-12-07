@@ -50,6 +50,7 @@ func TestHTTPReplicaCeilingRoundTrip(t *testing.T) {
 					case "rollout":
 						d.SourceID = strings.Repeat("b", 32)
 					case "different demand":
+						d.Verified = false
 						d.InFlight = pointer(4)
 					case "stale":
 						d.At -= 30000
@@ -74,6 +75,9 @@ func TestHTTPReplicaCeilingRoundTrip(t *testing.T) {
 				t.Fatal(findings)
 			}
 			r := findings[0]
+			if tc == "different demand" && !strings.Contains(r.Next, "different replica counts") {
+				t.Fatal(r.Next)
+			}
 			if tc == "above budget" && !strings.Contains(r.Next, "approved ceiling of 3") {
 				t.Fatal(r.Next)
 			}
