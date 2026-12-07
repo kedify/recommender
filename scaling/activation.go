@@ -200,7 +200,7 @@ func Evaluate(in Input, at time.Time) Result {
 			r.Reason = "Observation timestamps conflict"
 			return r
 		}
-		complete := s.measured() && s.RawAt > prevRaw && s.At-s.RawAt <= maxGap
+		complete := s.measured() && s.ReadStart > 0 && s.ReadStart <= s.At && s.At-s.ReadStart <= maxGap && s.RawAt > prevRaw && s.At-s.RawAt <= maxGap
 		latestComplete = complete
 		if s.At-prev > maxGap || !complete {
 			reset()
@@ -221,7 +221,7 @@ func Evaluate(in Input, at time.Time) Result {
 		}
 		if !crossed && *s.Raw == 1 && zero && !*s.Active {
 			if start == 0 {
-				start = s.RawAt
+				start = max(s.At, s.RawAt)
 				initialActive = s.LastActive
 			}
 			if s.LastActive != initialActive {
@@ -229,9 +229,9 @@ func Evaluate(in Input, at time.Time) Result {
 				continue
 			}
 			// The metric may precede the end of the multi-resource read.
-			lastSingleton = min(s.At, s.RawAt) - clockSkew.Milliseconds()
+			lastSingleton = min(s.ReadStart, s.RawAt) - clockSkew.Milliseconds()
 			// Source precision and bounded clock skew cannot contribute to the proof.
-			wait = (s.RawAt - start - 2*clockSkew.Milliseconds()) / 1000
+			wait = (min(s.ReadStart, s.RawAt) - start - 2*clockSkew.Milliseconds()) / 1000
 			qualified = wait > int64(c.WaitSeconds) && wait >= 2*int64(c.PollSeconds)
 			continue
 		}
@@ -284,7 +284,7 @@ func Evaluate(in Input, at time.Time) Result {
 const clockSkew = 2 * time.Second
 
 func (s Sample) measured() bool {
-	return s.Issue == "" && s.Raw != nil && !math.IsNaN(*s.Raw) && !math.IsInf(*s.Raw, 0) && *s.Raw >= 0 && math.Trunc(*s.Raw) == *s.Raw &&
+	return s.Issue == "" && s.ControllerIssue == "" && s.Raw != nil && !math.IsNaN(*s.Raw) && !math.IsInf(*s.Raw, 0) && *s.Raw >= 0 && math.Trunc(*s.Raw) == *s.Raw &&
 		s.Active != nil && s.Pods != nil && *s.Pods >= 0 && s.Ready != nil && *s.Ready >= 0 && *s.Ready <= *s.Pods && s.Desired != nil && *s.Desired >= 0 &&
 		s.RawAt > 0 && s.RawAt <= s.At+clockSkew.Milliseconds() && s.At-s.RawAt <= MaxGap.Milliseconds()
 }

@@ -35,6 +35,12 @@ type HTTPSampler struct{ last time.Time }
 // Collect performs one bounded batch for all eligible owners. Callers own
 // the cadence. The fixed, installation-owned traffic Service defines coverage.
 func (h *HTTPSampler) Collect(ctx context.Context, read Reader, fetch HTTPFetch, ns string, snapshots []Snapshot, now func() time.Time) {
+	h.CollectWithInventory(ctx, read, read, fetch, ns, snapshots, now)
+}
+
+// CollectWithInventory uses the caller's existing inventory for discovery.
+// Only a plausible increase needs a live membership check after the HTTP reads.
+func (h *HTTPSampler) CollectWithInventory(ctx context.Context, inventory, live Reader, fetch HTTPFetch, ns string, snapshots []Snapshot, now func() time.Time) {
 	if h == nil || now().Sub(h.last) < 30*time.Second || len(validation.IsDNS1123Label(ns)) > 0 || len(snapshots) > MaxOwners {
 		return
 	}
@@ -59,42 +65,47 @@ func (h *HTTPSampler) Collect(ctx context.Context, read Reader, fetch HTTPFetch,
 	defer cancel()
 	var svc core.Service
 	prefix := "/api/v1/namespaces/" + ns
-	if read(ctx, prefix+"/services/"+trafficService, &svc) != nil || svc.UID == "" || svc.Namespace != ns || svc.Name != trafficService || svc.DeletionTimestamp != nil || svc.Spec.PublishNotReadyAddresses || svc.Spec.Type == core.ServiceTypeExternalName || svc.Spec.Selector["app.kubernetes.io/component"] != "interceptor" || svc.Spec.Selector["app.kubernetes.io/name"] != "http-add-on" {
+	if inventory(ctx, prefix+"/services/"+trafficService, &svc) != nil || svc.UID == "" || svc.Namespace != ns || svc.Name != trafficService || svc.DeletionTimestamp != nil || svc.Spec.PublishNotReadyAddresses || svc.Spec.Type == core.ServiceTypeExternalName || svc.Spec.Selector["app.kubernetes.io/component"] != "interceptor" || svc.Spec.Selector["app.kubernetes.io/name"] != "http-add-on" {
 		return
 	}
 	slicePath := "/apis/discovery.k8s.io/v1/namespaces/" + ns + "/endpointslices?limit=9&labelSelector=" + url.QueryEscape(discovery.LabelServiceName+"="+trafficService)
-	members := func() (map[string]string, bool) {
+	members := func(read Reader) (map[string]string, map[string][2]string, bool) {
 		var list discovery.EndpointSliceList
 		if read(ctx, slicePath, &list) != nil || list.Continue != "" || len(list.Items) == 0 || len(list.Items) > maxInterceptors {
-			return nil, false
+			return nil, nil, false
 		}
 		ips := map[string]string{}
+		versions := map[string][2]string{}
 		for _, sl := range list.Items {
+			if sl.Name == "" || sl.UID == "" || sl.ResourceVersion == "" || versions[sl.Name][0] != "" {
+				return nil, nil, false
+			}
+			versions[sl.Name] = [2]string{string(sl.UID), sl.ResourceVersion}
 			owner := metav1.GetControllerOf(&sl)
 			if sl.Namespace != ns || sl.Labels[discovery.LabelServiceName] != trafficService || sl.Labels[discovery.LabelManagedBy] != "endpointslice-controller.k8s.io" || sl.DeletionTimestamp != nil || owner == nil || owner.Kind != "Service" || owner.APIVersion != "v1" || owner.UID != svc.UID || owner.Name != svc.Name {
-				return nil, false
+				return nil, nil, false
 			}
 			for _, e := range sl.Endpoints {
 				ref := e.TargetRef
 				if ref == nil || ref.Kind != "Pod" || ref.Namespace != ns || ref.UID == "" || e.Conditions.Ready == nil || !*e.Conditions.Ready || e.Conditions.Terminating != nil && *e.Conditions.Terminating || e.Conditions.Serving != nil && !*e.Conditions.Serving || len(e.Addresses) != 1 {
-					return nil, false
+					return nil, nil, false
 				}
 				// Deduplicate repeated entries. Mixed address families are unsupported.
 				id := string(ref.UID)
 				if prev, exists := ips[id]; exists && prev != e.Addresses[0] {
-					return nil, false
+					return nil, nil, false
 				}
 				ips[id] = e.Addresses[0]
 			}
 		}
-		return ips, len(ips) > 0 && len(ips) <= maxInterceptors
+		return ips, versions, len(ips) > 0 && len(ips) <= maxInterceptors
 	}
-	membersBefore, ok := members()
+	membersBefore, versions, ok := members(inventory)
 	if !ok {
 		return
 	}
 	var list core.PodList
-	if read(ctx, prefix+"/pods?limit=9&labelSelector="+url.QueryEscape(labels.SelectorFromSet(svc.Spec.Selector).String()), &list) != nil || list.Continue != "" || len(list.Items) != len(membersBefore) {
+	if inventory(ctx, prefix+"/pods?limit=9&labelSelector="+url.QueryEscape(labels.SelectorFromSet(svc.Spec.Selector).String()), &list) != nil || list.Continue != "" || len(list.Items) != len(membersBefore) {
 		return
 	}
 	pods := make([]HTTPPod, 0, len(list.Items))
@@ -135,11 +146,24 @@ func (h *HTTPSampler) Collect(ctx context.Context, read Reader, fetch HTTPFetch,
 		})
 	}
 	wg.Wait()
-	after, ok := members()
-	stable := ok && maps.Equal(membersBefore, after)
+	var candidates []*HTTPDemand
 	for key, s := range selected {
-		if d := sumHTTP(key, s.Config, pods, responses, stable, now().UnixMilli()); d != nil {
-			s.Sample.HTTPDemand = d
+		d := sumHTTP(key, s.Config, pods, responses, true, now().UnixMilli())
+		if d == nil {
+			continue
+		}
+		s.Sample.HTTPDemand = d
+		if d.Verified && possibleHTTPIncrease(s) {
+			candidates = append(candidates, d)
+		}
+		d.Verified = false
+	}
+	if len(candidates) > 0 {
+		after, liveVersions, ok := members(live)
+		if ok && maps.Equal(versions, liveVersions) && maps.Equal(membersBefore, after) {
+			for _, d := range candidates {
+				d.Verified = true
+			}
 		}
 	}
 }

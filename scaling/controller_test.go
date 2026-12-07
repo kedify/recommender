@@ -123,7 +123,11 @@ func TestCooldownHoldoutAndTelemetry(t *testing.T) {
 			if got != tc.numeric {
 				t.Fatalf("numeric %v findings %+v", got, fs)
 			}
-			if got && (*fs[0].Proposed != 34 || fs[0].Episodes != 3 || fs[0].WaitLowerBoundMillis <= 8000) {
+			wantMillis := int64(14000)
+			if tc.name == "fractional objective miss" {
+				wantMillis = 8500
+			}
+			if got && (*fs[0].Proposed != 34 || fs[0].Episodes != 3 || fs[0].WaitLowerBoundMillis != wantMillis) {
 				t.Fatal(fs[0])
 			}
 		})

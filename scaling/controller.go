@@ -269,14 +269,14 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		r.Next = "Set the acceptable time from activation to a ready worker."
 	case c.ExtraIdle <= 0 || c.ExtraIdle > 3600:
 		r.Next = "Set the extra idle time the workload can afford per return."
-	case episodes == 0:
-		r.Next = "Capture activity and readiness closer together during a cold return to measure the delay."
-	case episodes < 3:
-		r.Next = "Observe two comparable cold returns and one later confirming return."
 	case waking:
 		r.Next = "Wait for the current activation to reach readiness."
 	case block != "":
 		r.Next = block
+	case episodes == 0:
+		r.Next = "Capture activity and readiness closer together during a cold return to measure the delay."
+	case episodes < 3:
+		r.Next = "Observe two comparable cold returns and one later confirming return."
 	case longest-shortest > max(c.PollSeconds*2, 5):
 		r.Next = "Idle gaps vary too much for one cooldown. Review a warm minimum if every arrival needs a ready worker."
 	case candidate <= c.CooldownSeconds || candidate-c.CooldownSeconds > c.ExtraIdle:

@@ -481,6 +481,7 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	}
 	if c.RedisExtension {
 		s.Sample.Issue = observeRedis(ctx, read, s, so, selected, d, now)
+		return s.Sample.ControllerIssue
 	}
 	return ""
 }
@@ -520,6 +521,7 @@ func observeRedis(ctx context.Context, read Reader, s *Snapshot, so object, sele
 		}
 	}
 	if issue := observePods(ctx, read, s, d); issue != "" {
+		s.Sample.ControllerIssue = issue
 		return issue
 	}
 	var raw struct {
@@ -546,7 +548,8 @@ func observeRedis(ctx context.Context, read Reader, s *Snapshot, so object, sele
 	// spec change, including an owner recreated under the same name.
 	var end object
 	if err := read(ctx, path(kedaAPI, c.Namespace, "scaledobjects/"+url.PathEscape(c.Owner)), &end); err != nil || end.Metadata.UID != c.OwnerUID || end.Metadata.Generation != c.Generation || !maps.Equal(end.Metadata.Annotations, so.Metadata.Annotations) || end.Metadata.DeletionTimestamp != nil {
-		return "ScaledObject changed during observation"
+		s.Sample.ControllerIssue = "ScaledObject changed during observation"
+		return s.Sample.ControllerIssue
 	}
 	return ""
 }
@@ -618,8 +621,15 @@ func observePods(ctx context.Context, read Reader, s *Snapshot, d deployment) st
 		if len(pod.Metadata.OwnerReferences) != 1 || !pod.Metadata.ownedBy("apps/v1", "ReplicaSet", pod.Metadata.OwnerReferences[0].Name, current) || pod.Metadata.DeletionTimestamp != nil {
 			return "Overlapping rollout or terminating Pods"
 		}
-		if status(pod.Status.Conditions, "Ready") == "True" {
+		if pod.Status.Phase == "Unknown" {
+			return "Pod readiness is changing"
+		}
+		switch status(pod.Status.Conditions, "Ready") {
+		case "True":
 			ready++
+		case "False":
+		default:
+			return "Pod readiness is changing"
 		}
 	}
 	if ready != d.Status.ReadyReplicas || len(pods.Items) != d.Status.Replicas {

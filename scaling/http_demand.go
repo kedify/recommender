@@ -67,18 +67,7 @@ func confirmHTTP(m *CeilingMetric, window []Sample, replicas int) string {
 			return "Observe the same complete interceptor fleet and route throughout the capped window."
 		}
 		last = d.At
-		total := *d.Rate
-		switch m.HTTPMetric {
-		case "concurrency":
-			total = float64(*d.InFlight)
-		case "requestRate":
-		default:
-			return "Verify the selected HTTP metric."
-		}
-		// The interceptor reports thousandths per bucket. Integer arithmetic avoids
-		// rounding a sum such as 0.1 + 0.2 above an exact replica boundary.
-		milli := math.Round(total * 1000)
-		if m.Target <= 0 || milli <= 0 || milli > maxExactMetric || math.Abs(total*1000-milli) > 1e-5 || (int64(milli)-1)/m.Target+1 != int64(replicas) {
+		if !httpCountMatches(m, d, replicas) {
 			return "The selected HTTP demand and HPA readings imply different replica counts. Observe another steady period."
 		}
 	}
@@ -86,6 +75,32 @@ func confirmHTTP(m *CeilingMetric, window []Sample, replicas int) string {
 		return "Collect both HTTP readings across a complete rate window and five minutes of capped traffic."
 	}
 	return ""
+}
+
+func possibleHTTPIncrease(snapshot *Snapshot) bool {
+	c, s := snapshot.Config, snapshot.Sample
+	if c.MaxSafeReplicas <= c.Max || s.Issue != "" || !s.controllerMeasured() || !*s.Active || !s.LimitCurrent || s.Limit != "TooManyReplicas" || s.CeilingLimitedSince <= 0 || s.CeilingTargetVersion == 0 || s.CeilingReading == nil || s.Current == nil || s.ControllerDesired == nil {
+		return false
+	}
+	if *s.Current != c.Max || *s.Ready != c.Max || *s.Desired != c.Max || *s.Pods != c.Max || *s.ControllerDesired != c.Max {
+		return false
+	}
+	n, ok := c.CeilingMetric.replicas(c.Max, *s.CeilingReading)
+	return ok && n <= c.MaxSafeReplicas && httpCountMatches(c.CeilingMetric, s.HTTPDemand, n)
+}
+
+func httpCountMatches(m *CeilingMetric, d *HTTPDemand, replicas int) bool {
+	total := *d.Rate
+	switch m.HTTPMetric {
+	case "concurrency":
+		total = float64(*d.InFlight)
+	case "requestRate":
+	default:
+		return false
+	}
+	// Convert the reported thousandths per bucket before rounding to replicas.
+	milli := math.Round(total * 1000)
+	return m.Target > 0 && milli > 0 && milli <= maxExactMetric && math.Abs(total*1000-milli) <= 1e-5 && (int64(milli)-1)/m.Target+1 == int64(replicas)
 }
 
 func (d HTTPDemand) appendReadings(out []Reading, base Reading) []Reading {

@@ -14,7 +14,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 	const owner = "worker"
 	now := time.Unix(1700000000, 0).UTC()
 	for _, tc := range []struct{ name, want string }{
-		{"healthy", ""}, {"previous list", "Generated settings differ from the owner"}, {"denied", "Raw trigger read is denied"}, {"stale", "Raw trigger reading is stale or invalid"},
+		{"healthy", ""}, {"list mode", ""}, {"previous list", "Generated settings differ from the owner"}, {"denied", "Raw trigger read is denied"}, {"stale", "Raw trigger reading is stale or invalid"},
 		{"scaler error", "Trigger reports scaler errors"}, {"fallback", "Controller is unhealthy, paused or in fallback"},
 		{"standalone", "Missing or competing autoscaler owner"}, {"second writer", "Missing or competing autoscaler owner"}, {"another owner", "Multiple ScaledObjects target this workload"},
 		{"KPA", "Verify the KPA version and effective defaults"}, {"class switch", "Requested and generated controller classes differ"}, {"canary", "Overlapping rollout or terminating Pods"},
@@ -135,7 +135,11 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 				}
 				return json.Unmarshal(b, out)
 			}
-			snaps, err := Collect(t.Context(), read, ns, owner, "keda", func() time.Time { return now })
+			name := owner
+			if tc.name == "list mode" {
+				name = ""
+			}
+			snaps, err := Collect(t.Context(), read, ns, name, "keda", func() time.Time { return now })
 			if err != nil || len(snaps) != 1 || snaps[0].Sample.Issue != tc.want {
 				t.Fatalf("got %+v, %v", snaps, err)
 			}

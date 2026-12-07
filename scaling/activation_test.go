@@ -19,7 +19,7 @@ func observedQueue() Input {
 		if active {
 			lastActive = at
 		}
-		in.Samples = append(in.Samples, Sample{At: at, RawAt: at, Raw: pointer(raw), Active: pointer(active), Desired: pointer(ready), Pods: pointer(ready), Ready: pointer(ready), LastActive: lastActive})
+		in.Samples = append(in.Samples, Sample{At: at, ReadStart: at, RawAt: at, Raw: pointer(raw), Active: pointer(active), Desired: pointer(ready), Pods: pointer(ready), Ready: pointer(ready), LastActive: lastActive})
 	}
 	for range 2 {
 		add(0, 0, false)
@@ -55,10 +55,16 @@ func TestMeasuredQueue(t *testing.T) {
 				in.Samples[i].Raw = nil
 			}
 		},
-		"missing pods":    func(in *Input) { in.Samples[len(in.Samples)-1].Pods = nil },
-		"stale source":    func(in *Input) { in.Samples[len(in.Samples)-1].RawAt -= 100000 },
-		"future source":   func(in *Input) { in.Samples[len(in.Samples)-1].RawAt += 5000 },
-		"repeated source": func(in *Input) { last := len(in.Samples) - 1; in.Samples[last].RawAt = in.Samples[last-1].RawAt },
+		"acquisition gap": func(in *Input) {
+			for i := range in.Samples {
+				in.Samples[i].ReadStart = in.Samples[i].At - 30000
+			}
+		},
+		"missing controller state": func(in *Input) { in.Samples[len(in.Samples)-1].ControllerIssue = "missing" },
+		"missing pods":             func(in *Input) { in.Samples[len(in.Samples)-1].Pods = nil },
+		"stale source":             func(in *Input) { in.Samples[len(in.Samples)-1].RawAt -= 100000 },
+		"future source":            func(in *Input) { in.Samples[len(in.Samples)-1].RawAt += 5000 },
+		"repeated source":          func(in *Input) { last := len(in.Samples) - 1; in.Samples[last].RawAt = in.Samples[last-1].RawAt },
 		"long coverage gap": func(in *Input) {
 			for i := 5; i < len(in.Samples); i++ {
 				in.Samples[i].At += 60000
@@ -161,7 +167,11 @@ func TestOnlyScaledObjectSeeds(t *testing.T) {
 	var paths []string
 	_, err := Collect(context.Background(), func(_ context.Context, path string, out any) error {
 		paths = append(paths, path)
-		if !strings.Contains(path, "scaledobjects?") {
+		if strings.Contains(path, "scaledobjects?") {
+			out.(*list[object]).Items = []object{{Metadata: meta{Name: "worker", UID: "owner"}}}
+			return nil
+		}
+		if strings.Contains(path, "/jobs") || strings.Contains(path, "/pods") {
 			return errors.New("unavailable")
 		}
 		return nil

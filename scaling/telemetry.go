@@ -78,7 +78,7 @@ func Readings(snapshot Snapshot) []Reading {
 	if s.ReadStart > 0 {
 		add("read_start_ms", float64(s.ReadStart))
 	}
-	if s.LastActive > 0 {
+	if s.LastActive > 0 || s.Raw != nil {
 		add("last_active_ms", float64(s.LastActive))
 	}
 	if s.ControllerDesired != nil {
@@ -241,6 +241,9 @@ func Histories(rows []Reading) ([]Input, error) {
 	for k, e := range entries {
 		if !e.fields["config"] {
 			return nil, fmt.Errorf("missing scaler config")
+		}
+		if e.s.Sample.Raw != nil && !e.fields["last_active_ms"] {
+			e.s.Sample.Issue = "Missing last activation time"
 		}
 		if !e.fields["state"] {
 			e.s.Sample.Issue = "Missing scaler state"

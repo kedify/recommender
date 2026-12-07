@@ -211,10 +211,6 @@ func (m CeilingMetric) replicas(n int, reading int64) (int, bool) {
 
 func applyCeiling(r *Result, limited []Sample) {
 	c := r.Config
-	if c.MaxSafeReplicas <= c.Max {
-		r.Next = "Set insights.kedify.io/max-safe-replicas after checking demand, latency, quota and downstream capacity above the current cap."
-		return
-	}
 	m := c.CeilingMetric
 	// Cover the most recent five minutes, including the observation at or
 	// immediately before the boundary. Earlier uninterrupted pressure may differ.
@@ -224,6 +220,16 @@ func applyCeiling(r *Result, limited []Sample) {
 		first--
 	}
 	window := limited[first:]
+	r.From = window[0].At
+	r.Points = controllerPoints(window)
+	if m != nil && isHTTPScaler(m.HTTPScaler) {
+		r.Points = httpChartPoints(window)
+	}
+	if c.MaxSafeReplicas <= c.Max {
+		r.Next = "Set insights.kedify.io/max-safe-replicas after checking demand, latency, quota and downstream capacity above the current cap."
+		return
+	}
+
 	if c.TriggerCount == 2 {
 		applyPairCeiling(r, window)
 		return
@@ -306,11 +312,6 @@ func applyCeiling(r *Result, limited []Sample) {
 		return
 	}
 	r.Proposed = pointer(candidate)
-	r.From = window[0].At
-	r.Points = controllerPoints(window)
-	if isHTTP {
-		r.Points = httpChartPoints(window)
-	}
 	if m.Kind == cpuUtilization {
 		r.Reason = fmt.Sprintf("At %d ready replicas, CPU stayed above the %d%% target and the HPA repeatedly requested at least one more worker.", c.Max, m.Target)
 	} else {
