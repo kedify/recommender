@@ -218,11 +218,11 @@ func applyPairCeiling(r *Result, window []Sample) {
 		}
 		for j, reading := range s.DriverReadings {
 			required := j == selected || needsPeer
-			changes[j].observe(s.At, *reading)
-			if required && i > 0 && s.At-changes[j].last > MaxGap.Milliseconds() {
+			if required && i > 0 && (changes[j].used || changes[j].previous == *reading) && s.At-changes[j].last > MaxGap.Milliseconds() {
 				r.Next = "Wait for fresh updates from the triggers supporting the higher ceiling."
 				return
 			}
+			changes[j].observe(s.At, *reading)
 			changes[j].used = changes[j].used || required
 		}
 	}

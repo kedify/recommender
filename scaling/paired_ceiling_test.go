@@ -75,6 +75,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		{"tie", 4},
 		{"over budget", 0},
 		{"stale winner", 0},
+		{"late change after a stale winner", 0},
 		{"missing competitor", 0},
 		{"older agent", 0},
 		{"rollout", 0},
@@ -176,6 +177,10 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 				case "gap between fresh readings":
 					if i >= 3 && i <= 5 {
 						continue
+					}
+				case "late change after a stale winner":
+					if i >= 2 && i <= 5 {
+						v = 17500
 					}
 				case "stale winner":
 					v = 17500

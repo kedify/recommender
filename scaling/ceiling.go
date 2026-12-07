@@ -20,6 +20,7 @@ const (
 // External target and readings use Kubernetes milli-units per replica.
 // CPU target and readings are whole percentages of the effective CPU request.
 type CeilingMetric struct {
+	HTTPScaler       string `json:"httpScaler,omitempty"`
 	HTTPMetric       string `json:"httpMetric,omitempty"`
 	PartitionBounded bool   `json:"partitionBounded,omitempty"`
 	Kind             string `json:"kind"`
@@ -117,6 +118,7 @@ func ceilingMetric(so object, h controller, d deployment) *CeilingMetric {
 			metric := &CeilingMetric{Kind: externalAverage, Name: x.Metric.Name, Target: target, PartitionBounded: isKafkaScaler(t.Type)}
 			if isHTTPScaler(t.Type) {
 				metric.HTTPMetric = t.Metadata["scalingMetric"]
+				metric.HTTPScaler = t.Type
 			}
 			return metric
 		}
@@ -232,8 +234,9 @@ func applyCeiling(r *Result, limited []Sample) {
 	}
 	// Older single-trigger observations supplied the generated name but could
 	// not distinguish a forecast or attest Kafka partition capacity.
-	if m != nil && (m.HTTPMetric != "" || strings.HasPrefix(m.Name, "s0-http-")) {
-		r.Next = "The HTTP HPA reading can combine request rate and concurrency. Check a separately measured demand signal before raising the ceiling."
+	isHTTP := m != nil && (m.HTTPMetric != "" || strings.HasPrefix(m.Name, "s0-http-"))
+	if isHTTP && m.HTTPScaler != "kedify-http" {
+		r.Next = confirmHTTP(m, window, 0)
 		return
 	}
 	if m != nil && m.Kind == externalAverage && strings.HasPrefix(m.Name, "s0-predicted-") {
@@ -292,6 +295,12 @@ func applyCeiling(r *Result, limited []Sample) {
 		r.Next = "Demand moved in only one direction or stayed flat. Observe a settled window before choosing a ceiling."
 		return
 	}
+	if isHTTP {
+		if reason := confirmHTTP(m, window, candidate); reason != "" {
+			r.Next = reason
+			return
+		}
+	}
 	if candidate > c.MaxSafeReplicas {
 		r.Next = fmt.Sprintf("Demand points to %d replicas, above the workload's approved ceiling of %d.", candidate, c.MaxSafeReplicas)
 		return
@@ -299,6 +308,9 @@ func applyCeiling(r *Result, limited []Sample) {
 	r.Proposed = pointer(candidate)
 	r.From = window[0].At
 	r.Points = controllerPoints(window)
+	if isHTTP {
+		r.Points = httpChartPoints(window)
+	}
 	if m.Kind == cpuUtilization {
 		r.Reason = fmt.Sprintf("At %d ready replicas, CPU stayed above the %d%% target and the HPA repeatedly requested at least one more worker.", c.Max, m.Target)
 	} else {

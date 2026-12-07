@@ -65,12 +65,13 @@ type Config struct {
 }
 
 type Sample struct {
-	DriverSelection      int      `json:"driverSelection,omitempty"`
-	DriverReadings       []*int64 `json:"driverReadings,omitempty"`
-	CeilingTargetVersion int64    `json:"ceilingTargetVersion,omitempty"`
-	CeilingLimitedSince  int64    `json:"ceilingLimitedSince,omitempty"`
-	CeilingReading       *int64   `json:"ceilingReading,omitempty"`
-	LimitCurrent         bool     `json:"limitCurrent,omitempty"`
+	HTTPDemand           *HTTPDemand `json:"httpDemand,omitempty"`
+	DriverSelection      int         `json:"driverSelection,omitempty"`
+	DriverReadings       []*int64    `json:"driverReadings,omitempty"`
+	CeilingTargetVersion int64       `json:"ceilingTargetVersion,omitempty"`
+	CeilingLimitedSince  int64       `json:"ceilingLimitedSince,omitempty"`
+	CeilingReading       *int64      `json:"ceilingReading,omitempty"`
+	LimitCurrent         bool        `json:"limitCurrent,omitempty"`
 	// Earliest receipt boundary for the joined controller and target reads.
 	ReadStart       int64  `json:"readStart,omitempty"`
 	ControllerIssue string `json:"controllerIssue,omitempty"`

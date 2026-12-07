@@ -49,12 +49,16 @@ func controllerFindings(in Input, at time.Time) []Result {
 	}
 	last := samples[len(samples)-1]
 	r.From, r.To, r.Latest = samples[0].At, last.At, last
+	r.Latest.HTTPDemand = latestHTTP(samples)
 	for i, s := range samples {
 		if i > 0 && s.At <= samples[i-1].At {
 			return hold("Observation timestamps conflict", "Collect a new observation window.")
 		}
 	}
 	r.Points = controllerPoints(samples)
+	if c.CeilingMetric != nil && c.CeilingMetric.HTTPScaler != "" {
+		r.Points = httpChartPoints(samples)
+	}
 	if r.To <= 0 || r.To > at.UnixMilli() || at.UnixMilli()-r.To > Freshness.Milliseconds() {
 		return hold("Controller observations are stale", "Check the Agent collection interval and latest observation.")
 	}
@@ -119,6 +123,12 @@ func controllerFindings(in Input, at time.Time) []Result {
 		if f, ok := cooldownFinding(r, samples); ok {
 			out = append(out, f)
 		}
+	}
+	if len(out) == 0 && c.CeilingMetric != nil && c.CeilingMetric.HTTPScaler != "" && r.Latest.HTTPDemand != nil {
+		r.Title = "HTTP demand"
+		r.Reason = r.Latest.HTTPDemand.Summary()
+		r.Next = "No sustained replica ceiling was observed."
+		out = append(out, r)
 	}
 	return out
 }

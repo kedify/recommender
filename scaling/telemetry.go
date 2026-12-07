@@ -37,6 +37,9 @@ func Readings(snapshot Snapshot) []Reading {
 	state.Issue = s.Issue
 	state.Value = 1
 	out := []Reading{info, state}
+	if s.HTTPDemand != nil {
+		out = s.HTTPDemand.appendReadings(out, base)
+	}
 	if c.ControllerEvidence {
 		controller := base
 		controller.Field = "controller_state"
@@ -138,6 +141,25 @@ func Histories(rows []Reading) ([]Input, error) {
 		case "config":
 			if len(r.Config) > 4096 || configID([]byte(r.Config)) != r.Key || json.Unmarshal([]byte(r.Config), &e.s.Config) != nil || e.s.Config.Namespace != r.Namespace || e.s.Config.Owner != r.Owner {
 				return nil, fmt.Errorf("invalid scaler identity")
+			}
+		case "http_observed_ms", "http_arrivals_per_bucket", "http_in_flight":
+			if s.HTTPDemand == nil {
+				s.HTTPDemand = &HTTPDemand{}
+			}
+			d := s.HTTPDemand
+			switch r.Field {
+			case "http_observed_ms":
+				if r.Value > 0 && r.Value < maxExactMetric && math.Trunc(r.Value) == r.Value && len(r.Config) <= 256 && json.Unmarshal([]byte(r.Config), &d.HTTPSource) == nil {
+					d.At = int64(r.Value)
+				}
+			case "http_arrivals_per_bucket":
+				if r.Value >= 0 && r.Value < maxExactMetric {
+					d.Rate = pointer(r.Value)
+				}
+			case "http_in_flight":
+				if r.Value >= 0 && r.Value <= math.MaxInt32 && math.Trunc(r.Value) == r.Value {
+					d.InFlight = pointer(int(r.Value))
+				}
 			}
 		case "driver_selection":
 			if r.Value >= driverSkipped && r.Value <= maxDriverTriggers && math.Trunc(r.Value) == r.Value {
