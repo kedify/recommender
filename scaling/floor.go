@@ -71,39 +71,51 @@ func applyFloorReduction(r *Result, limited []Sample) {
 		block = time.Duration(*c.ScaleDownSeconds) * time.Second
 	}
 	last := limited[len(limited)-1]
-	first := len(limited) - 1
+	r.Next = "Observe three sustained periods of changing whole-workload CPU at the minimum with enough capacity on one fewer worker."
+	first := len(limited)
+	for first > 0 {
+		s := limited[first-1]
+		if s.Active == nil || !*s.Active || s.Current == nil || *s.Current != c.Min || s.ReadStart <= 0 || s.ReadStart > s.At || s.At-s.ReadStart > MaxGap.Milliseconds() || s.CeilingTargetVersion <= 0 || s.CeilingTargetVersion != last.CeilingTargetVersion || s.CeilingLimitedSince <= 0 || s.CeilingLimitedSince != last.CeilingLimitedSince || s.CeilingReading == nil {
+			break
+		}
+		first--
+	}
+	limited = limited[first:]
+	if len(limited) == 0 || last.At-limited[0].At < (3*block).Milliseconds() {
+		return
+	}
+	var peak int64
+	for _, s := range limited {
+		reading := *s.CeilingReading
+		// HPA utilization is truncated. Check the upper end of that interval
+		// against the remaining capacity, including earlier peaks in this run.
+		if reading <= 0 || reading > math.MaxInt32 || int64(c.Min)*(reading+1) > int64(c.Min-1)*c.CeilingMetric.Target {
+			r.Next = "The observed CPU peak leaves insufficient measured headroom on one fewer worker."
+			return
+		}
+		peak = max(peak, reading)
+	}
+	first = len(limited) - 1
 	for first > 0 && last.At-limited[first].At < (3*block).Milliseconds() {
 		first--
 	}
 	window := limited[first:]
-	r.Next = "Observe three sustained periods of changing whole-workload CPU at the minimum with enough capacity on one fewer worker."
-	if last.At-window[0].At < (3 * block).Milliseconds() {
-		return
-	}
 	var changes [3]ceilingChanges
 	var lows, highs [3]int64
-	var peak int64
+	var latestChange ceilingChanges
 	for _, s := range window {
-		if s.Active == nil || !*s.Active || s.Current == nil || *s.Current != c.Min || s.ReadStart <= 0 || s.ReadStart > s.At || s.At-s.ReadStart > MaxGap.Milliseconds() || s.CeilingTargetVersion <= 0 || s.CeilingTargetVersion != last.CeilingTargetVersion || s.CeilingLimitedSince <= 0 || s.CeilingLimitedSince != last.CeilingLimitedSince || s.CeilingReading == nil {
-			return
-		}
 		reading := *s.CeilingReading
-		// CPU utilization is truncated to a whole percent. Bound aggregate
-		// demand at the upper end of that interval before dividing it among N-1.
-		if reading <= 0 || reading > math.MaxInt32 || int64(c.Min)*(reading+1) > int64(c.Min-1)*c.CeilingMetric.Target {
+		if latestChange.last > 0 && s.At-latestChange.last > MaxGap.Milliseconds() {
+			r.Next = "Confirm fresh, changing HPA CPU readings throughout the three observation periods."
 			return
 		}
+		latestChange.observe(s.At, reading)
 		part := 2 - min(2, int((last.At-s.At)/block.Milliseconds()))
 		if lows[part] == 0 || reading < lows[part] {
 			lows[part] = reading
 		}
 		highs[part] = max(highs[part], reading)
-		v := &changes[part]
-		if v.last > 0 && reading == v.previous && s.At-v.last > MaxGap.Milliseconds() {
-			return
-		}
-		v.observe(s.At, reading)
-		peak = max(peak, reading)
+		changes[part].observe(s.At, reading)
 	}
 	// Require a real demand cycle per interval, beyond whole-percent noise.
 	for i, v := range changes {
@@ -111,14 +123,14 @@ func applyFloorReduction(r *Result, limited []Sample) {
 			return
 		}
 	}
-	r.From, r.Points = window[0].At, controllerPoints(window)
+	r.From, r.Points = limited[0].At, controllerPoints(limited)
 	r.Proposed = pointer(c.Min - 1)
 	projected := (int64(c.Min)*(peak+1) + int64(c.Min-2)) / int64(c.Min-1)
-	r.Reason = fmt.Sprintf("Across three load cycles at %d ready workers, reported CPU peaked at %d%% of requests. Redistributing that CPU over %d workers projects up to %d%% per worker against a %d%% target.", c.Min, peak, c.Min-1, projected, c.CeilingMetric.Target)
-	r.Next = "If you want to reduce baseline capacity, trial one fewer worker and compare latency and throughput under similar demand."
+	r.Reason = fmt.Sprintf("Average CPU peaked at %d%% of requests over %s with %d workers ready. Demand rose and fell in each of the last three %s periods. At a minimum of %d and the same total demand, average CPU would be at most %d%% against a %d%% target.", peak, (time.Duration(last.At-r.From) * time.Millisecond).Round(time.Second), c.Min, block, c.Min-1, projected, c.CeilingMetric.Target)
+	r.Next = "If you want to reduce baseline capacity, trial one fewer worker and check load distribution, latency and throughput under similar demand."
 	r.Warning = "This reduces spare capacity. Check availability requirements, failure recovery and demand outside this window."
 	if c.Min == 2 {
-		r.Warning = "A single ready worker leaves no spare during a disruption. Check availability requirements and demand outside this window."
+		r.Warning = "A single ready worker leaves no spare during a disruption. Check PodDisruptionBudgets, availability requirements and demand outside this window."
 	}
 	r.scoreReplicaWindow(window)
 }

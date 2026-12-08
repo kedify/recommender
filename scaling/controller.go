@@ -193,13 +193,14 @@ func coldReturnFindings(r Result, samples []Sample) []Result {
 		prevAt := previous
 		previous = s.At
 		if !timed {
+			suffixStart = i + 1
 			continue
 		}
 		active := *s.Active
 		// Both kube timestamps are wall clocks. Bound source precision and skew.
 		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() || active && s.ReadStart-s.LastActive > int64(c.PollSeconds)*1000+clockSkew.Milliseconds()*2 {
 			reset()
-			suffixStart = i
+			suffixStart = i + 1
 			continue
 		}
 		atZero := !active && *s.Pods == 0 && *s.Desired == 0
@@ -249,6 +250,8 @@ func coldReturnFindings(r Result, samples []Sample) []Result {
 			waking, zero, warm, inactive = false, false, false, false
 		}
 		if active && *s.Ready == 1 && *s.Desired == 1 && *s.Pods == 1 && s.LastActive > 0 {
+			// Discard any initial or unpaired zero interval before this ready anchor.
+			episodeZeroMillis = 0
 			warm = true
 			inactive = false
 			zero = false
@@ -306,15 +309,16 @@ func coldReturnFindings(r Result, samples []Sample) []Result {
 	}
 	if !waking && block == "" && episodes >= 3 && r.WaitLowerBoundMillis > 0 && warmIdleCoverage(completedZero, episodeZeroMillis) &&
 		longest-shortest > max(c.PollSeconds*2, 5) && c.ReactiveActivation && c.Max >= 1 && c.CeilingIssue != "invalid-capacity" {
-		warm := r
-		warm.From, warm.Points = samples[suffixStart].At, controllerPoints(samples[suffixStart:])
-		warm.Setting, warm.Title, warm.Field = ReplicaFloor, "Replica minimum", "spec.minReplicaCount"
-		warm.Original, warm.Proposed = pointer(0), pointer(1)
-		warm.Reason = fmt.Sprintf("Across %d cold returns with varying idle gaps, activation preceded readiness by at least %s each time.", episodes, time.Duration(r.WaitLowerBoundMillis)*time.Millisecond)
-		warm.Next = "If you want a worker ready for the first arrival after idle, try keeping one worker warm."
-		warm.Warning = fmt.Sprintf("One worker would stay allocated through idle periods. Samples at zero accounted for about %s in this window. One replica provides no spare during a disruption.", (time.Duration(zeroMillis) * time.Millisecond).Round(time.Second))
-		warm.scoreEpisodes("cold returns with measured activation-to-readiness delays")
-		return []Result{r, warm}
+		floor := r
+		floor.From, floor.Points = samples[suffixStart].At, controllerPoints(samples[suffixStart:])
+		floor.Setting, floor.Title, floor.Field = ReplicaFloor, "Replica minimum", "spec.minReplicaCount"
+		floor.Original, floor.Proposed = pointer(0), pointer(1)
+		floor.Reason = fmt.Sprintf("Across %d cold returns with varying idle gaps, activation preceded readiness by at least %s each time.", episodes, time.Duration(r.WaitLowerBoundMillis)*time.Millisecond)
+		floor.Next = "If you want a worker ready for the first arrival after idle, try keeping one worker warm."
+		span := floor.To - floor.From
+		floor.Warning = fmt.Sprintf("One worker would stay allocated through idle periods. Samples at zero accounted for about %s of the %s observed (%d%%).", (time.Duration(zeroMillis) * time.Millisecond).Round(time.Second), (time.Duration(span) * time.Millisecond).Round(time.Second), 100*zeroMillis/span)
+		floor.scoreEpisodes("cold returns with measured activation-to-readiness delays")
+		return []Result{r, floor}
 	}
 	return []Result{r}
 }

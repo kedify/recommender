@@ -487,7 +487,7 @@ The optional ScaledObject annotation `insights.kedify.io/max-safe-replicas` reco
 
 A repeated singleton Redis wait can suggest waking on the first item. Three comparable cold returns can suggest a longer scale-to-zero cooldown and show the extra idle time per return. A positive minimum can make an explicit cooldown redundant.
 
-A minimum of zero can move to one after at least three measured cold returns with irregular idle gaps on a verified Redis list, RabbitMQ ready queue or supported Kafka lag trigger. The review shows how long workers stayed unready and how much observed idle time would carry the cost of a warm worker. A shorter cooldown that covers most returns at substantially lower cost takes precedence.
+A minimum of zero can move to one after at least three measured cold returns with irregular idle gaps on a verified Redis list, RabbitMQ ready queue or supported Kafka lag trigger. The review shows how long workers stayed unready and how much observed idle time would carry the cost of a warm worker. The warm-worker suggestion requires that the shortest cooldown extension covering a majority of completed returns would already pay for at least two thirds of the sampled time at zero, including the current idle interval.
 
 For a single whole-pod CPU utilization trigger, three consecutive load cycles of at least five minutes each can support lowering a positive minimum by one. All workers must be ready and the HPA must consistently request fewer. Even the observed peak, rounded upward and shared across one fewer worker, must fit the configured CPU target. The minimum stays at least one. Confidence describes the observations. Separate warnings explain idle cost or reduced spare capacity.
 

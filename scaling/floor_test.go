@@ -23,6 +23,25 @@ func TestMinimumChanges(t *testing.T) {
 		want int
 	}{
 		{"lower floor", nil, 2},
+		{"last worker", func(in *Input) {
+			in.Config.Min = 1
+			for i := range in.Samples {
+				n := 1
+				s := &in.Samples[i]
+				s.Current, s.Ready, s.Pods, s.Desired, s.ControllerDesired = &n, &n, &n, &n, &n
+			}
+		}, -1},
+		{"inactive", func(in *Input) { in.Samples[10].Active = pointer(false) }, -1},
+		{"longer stabilization", func(in *Input) { in.Config.ScaleDownSeconds = pointer(600) }, -1},
+		{"condition changed", func(in *Input) { in.Samples[11].CeilingLimitedSince++ }, -1},
+		{"rounding just fits", func(in *Input) { in.Samples[11].CeilingReading = pointer(int64(52)) }, 2},
+		{"earlier peak outside three most recent periods", func(in *Input) {
+			s := in.Samples[0]
+			s.At -= 30000
+			s.ReadStart = s.At
+			s.CeilingReading = pointer(int64(54))
+			in.Samples = append([]Sample{s}, in.Samples...)
+		}, -1},
 		{"whole CPU rounding", func(in *Input) { in.Samples[11].CeilingReading = pointer(int64(53)) }, -1},
 		{"unverified duration", func(in *Input) { in.Samples = in.Samples[1:] }, -1},
 		{"lost metric", func(in *Input) { in.Samples[10].CeilingReading = nil }, -1},
@@ -86,6 +105,9 @@ func TestMinimumChanges(t *testing.T) {
 			f := Findings(histories[0], time.UnixMilli(in.Samples[len(in.Samples)-1].At))
 			var got *Result
 			for i := range f {
+				if tc.want && f[i].Setting == Cooldown && f[i].Proposed != nil {
+					t.Fatal("warm floor and longer cooldown competed for the same returns")
+				}
 				if f[i].Setting == ReplicaFloor {
 					got = &f[i]
 				}
@@ -98,4 +120,27 @@ func TestMinimumChanges(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWarmCostIncludesOngoingIdleTime(t *testing.T) {
+	completed := []int64{20, 40, 45}
+	if !warmIdleCoverage(completed, 0) || warmIdleCoverage(completed, 200) {
+		t.Fatal("an extended unfinished idle period must withdraw warm-worker advice")
+	}
+}
+
+func TestInitialZeroIsNotACompletedReturn(t *testing.T) {
+	in := cooldownHistory([]int{26, 48, 28})
+	in.Config.ReactiveActivation = true
+	var initial []Sample
+	for second := int64(2); second < 100; second += 2 {
+		initial = append(initial, controllerSample(second, false, 0, 0, 0))
+	}
+	in.Samples = append(initial, in.Samples...)
+	for _, finding := range Findings(in, time.UnixMilli(in.Samples[len(in.Samples)-1].At)) {
+		if finding.Setting == ReplicaFloor && finding.Proposed != nil && *finding.Proposed == 1 && finding.Episodes == 3 {
+			return
+		}
+	}
+	t.Fatal("an idle interval before the first ready anchor must not distort the three completed returns")
 }
