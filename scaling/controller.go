@@ -99,6 +99,7 @@ func controllerFindings(in Input, at time.Time) []Result {
 			applyCeiling(&out[len(out)-1], samples[len(samples)-count:])
 		case last.Limit == "TooFewReplicas" && c.Min > 0 && *last.Ready == c.Min && latestActive-earliestActive >= time.Minute.Milliseconds():
 			add(ReplicaFloor, "Replica minimum", "spec.minReplicaCount", "The HPA repeatedly requested fewer replicas than the configured minimum, including during active demand.", "Check availability, disruption tolerance and cold-start requirements before lowering the minimum.", &c.Min)
+			applyFloorReduction(&out[len(out)-1], samples[len(samples)-count:])
 		}
 	}
 	// A sustained deficit is actionable even when the trigger units are unknown.
@@ -120,9 +121,7 @@ func controllerFindings(in Input, at time.Time) []Result {
 		removal.Confidence = pointer(95)
 		removal.ConfidenceReason = "The verified positive replica minimum and absence of an idle override disable scale-to-zero."
 	} else if c.Min == 0 && c.IdleReplicas == nil && c.InitialCooldown == 0 && c.TriggerCount == 1 && c.PollSeconds > 0 && c.PollSeconds <= 300 {
-		if f, ok := cooldownFinding(r, samples); ok {
-			out = append(out, f)
-		}
+		out = append(out, coldReturnFindings(r, samples)...)
 	}
 	if len(out) == 0 && c.CeilingMetric != nil && c.CeilingMetric.HTTPScaler != "" && r.Latest.HTTPDemand != nil {
 		r.Title = "HTTP demand"
@@ -151,20 +150,26 @@ func (s Sample) controllerMeasured() bool {
 // Follow a ready singleton through natural scale-to-zero, renewed activation,
 // observed unready time and recovery. The first two completed returns set the
 // candidate. Every subsequent return independently tests that candidate.
-func cooldownFinding(r Result, samples []Sample) (Result, bool) {
+func coldReturnFindings(r Result, samples []Sample) []Result {
 	c := r.Config
 	var warm, inactive, zero, waking, precedingZero bool
 	var coldActivations int
 	var anchor, start, lastUnready, previous int64
 	var episodes, candidate, shortest, longest int
 	block := ""
+	var lateGap, lastZero bool
+	var zeroMillis, episodeZeroMillis int64
+	var completedZero []int64
+	suffixStart := 0
 	reset := func() {
 		warm, inactive, zero, waking = false, false, false, false
 		episodes, candidate, shortest, longest = 0, 0, 0, 0
 		r.WaitLowerBoundMillis, r.WaitLowerBoundSeconds = 0, 0
 		block = ""
+		lateGap, lastZero, zeroMillis, episodeZeroMillis = false, false, 0, 0
+		completedZero = nil
 	}
-	for _, s := range samples {
+	for i, s := range samples {
 		measured := s.controllerMeasured()
 		if !measured || previous != 0 && s.At-previous > MaxGap.Milliseconds() {
 			precedingZero, coldActivations = false, 0
@@ -183,7 +188,9 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		timed := measured && s.ReadStart > 0 && s.ReadStart <= s.At && s.At-s.ReadStart <= MaxGap.Milliseconds()
 		if !timed || previous != 0 && s.At-previous > min(MaxGap.Milliseconds(), int64(max(10, c.PollSeconds*2))*1000) {
 			reset()
+			suffixStart = i
 		}
+		prevAt := previous
 		previous = s.At
 		if !timed {
 			continue
@@ -192,8 +199,15 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		// Both kube timestamps are wall clocks. Bound source precision and skew.
 		if s.LastActive < 0 || s.LastActive > s.At+clockSkew.Milliseconds() || active && s.ReadStart-s.LastActive > int64(c.PollSeconds)*1000+clockSkew.Milliseconds()*2 {
 			reset()
+			suffixStart = i
 			continue
 		}
+		atZero := !active && *s.Pods == 0 && *s.Desired == 0
+		if lastZero && atZero {
+			zeroMillis += s.At - prevAt
+			episodeZeroMillis += s.At - prevAt
+		}
+		lastZero = atZero
 		if warm && inactive && active && !zero && *s.Ready == 0 {
 			block = "A worker lost readiness while already warm. Check the workload before tuning cooldown."
 		}
@@ -207,6 +221,8 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 			}
 			if active && *s.Ready > 0 {
 				episodes++
+				completedZero = append(completedZero, episodeZeroMillis)
+				episodeZeroMillis = 0
 				gap := int((start-anchor+999)/1000) + c.PollSeconds + int(clockSkew.Seconds())
 				missed := max(int64(0), lastUnready-start)
 				if episodes == 1 || gap < shortest {
@@ -217,7 +233,7 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 					// Round upward in whole polls with one additional poll of sampling margin.
 					candidate = max(candidate, ((gap+c.PollSeconds-1)/c.PollSeconds+1)*c.PollSeconds)
 				} else if gap > candidate {
-					block = "A later idle gap exceeded the candidate. Collect more returns before changing cooldown."
+					lateGap = true
 				}
 				if missed == 0 {
 					block = "A cold return has no measured readiness delay."
@@ -259,7 +275,7 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		}
 	}
 	if episodes == 0 && coldActivations < 2 {
-		return Result{}, false
+		return nil
 	}
 	r.Setting, r.Title, r.Field, r.Original = Cooldown, "Scale-to-zero cooldown", "spec.cooldownPeriod", &c.CooldownSeconds
 	r.Episodes = episodes
@@ -272,6 +288,8 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		r.Next = "Wait for the current activation to reach readiness."
 	case block != "":
 		r.Next = block
+	case lateGap:
+		r.Next = "A later idle gap exceeded the candidate. Collect more returns before changing cooldown."
 	case episodes == 0:
 		r.Next = "Capture activity and readiness closer together during a cold return to measure the delay."
 	case episodes < 3:
@@ -286,5 +304,17 @@ func cooldownFinding(r Result, samples []Sample) (Result, bool) {
 		r.Reason = fmt.Sprintf("Across %d comparable cold returns, workers stayed unready for at least %s. The proposed cooldown covers those observed idle gaps.", episodes, time.Duration(r.WaitLowerBoundMillis)*time.Millisecond)
 		r.Next = fmt.Sprintf("Keep the last worker warm for up to %ds longer per idle period. Review the extra idle cost.", candidate-c.CooldownSeconds)
 	}
-	return r, true
+	if !waking && block == "" && episodes >= 3 && r.WaitLowerBoundMillis > 0 && warmIdleCoverage(completedZero, episodeZeroMillis) &&
+		longest-shortest > max(c.PollSeconds*2, 5) && c.ReactiveActivation && c.Max >= 1 && c.CeilingIssue != "invalid-capacity" {
+		warm := r
+		warm.From, warm.Points = samples[suffixStart].At, controllerPoints(samples[suffixStart:])
+		warm.Setting, warm.Title, warm.Field = ReplicaFloor, "Replica minimum", "spec.minReplicaCount"
+		warm.Original, warm.Proposed = pointer(0), pointer(1)
+		warm.Reason = fmt.Sprintf("Across %d cold returns with varying idle gaps, activation preceded readiness by at least %s each time.", episodes, time.Duration(r.WaitLowerBoundMillis)*time.Millisecond)
+		warm.Next = "If you want a worker ready for the first arrival after idle, try keeping one worker warm."
+		warm.Warning = fmt.Sprintf("One worker would stay allocated through idle periods. Samples at zero accounted for about %s in this window. One replica provides no spare during a disruption.", (time.Duration(zeroMillis) * time.Millisecond).Round(time.Second))
+		warm.scoreEpisodes("cold returns with measured activation-to-readiness delays")
+		return []Result{r, warm}
+	}
+	return []Result{r}
 }

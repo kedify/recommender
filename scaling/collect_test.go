@@ -165,7 +165,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 			}
 			if tc.want == "" {
 				s := snaps[0]
-				if !s.Config.Mapped || s.Config.Min != 0 || s.Config.Max != 100 || s.Config.CooldownSeconds != 300 || s.Config.ScaleDownSeconds != nil || s.Sample.Raw == nil || *s.Sample.Raw != 0 || s.Sample.Average != nil {
+				if !s.Config.ReactiveActivation || !s.Config.Mapped || s.Config.Min != 0 || s.Config.Max != 100 || s.Config.CooldownSeconds != 300 || s.Config.ScaleDownSeconds != nil || s.Sample.Raw == nil || *s.Sample.Raw != 0 || s.Sample.Average != nil {
 					t.Fatalf("default or metric semantics: %+v", s)
 				}
 			}

@@ -20,6 +20,7 @@ const (
 // trigger settings are authoritative only with this flag. ControllerMin and
 // ControllerMax carry separately observed values, including for a KPA.
 type Config struct {
+	ReactiveActivation bool           `json:"reactiveActivation,omitempty"`
 	CeilingIssue       string         `json:"ceilingIssue,omitempty"`
 	Driver             *DriverConfig  `json:"driver,omitempty"`
 	CeilingMetric      *CeilingMetric `json:"ceilingMetric,omitempty"`
@@ -101,6 +102,7 @@ type Input struct {
 }
 
 type Result struct {
+	Warning              string         `json:"warning,omitempty"`
 	Confidence           *int           `json:"confidence,omitempty"`
 	ConfidenceReason     string         `json:"confidenceReason,omitempty"`
 	DriverHistory        []DriverPeriod `json:"driverHistory,omitempty"`

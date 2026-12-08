@@ -452,6 +452,7 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 		}
 	}
 	c.CeilingMetric = ceilingMetric(so, selected, d)
+	c.ReactiveActivation = reactiveActivation(so, selected, *c)
 	pair := c.TriggerCount == 2 && c.Driver != nil && len(c.Driver.Signals) == 2
 	if pair {
 		for i, t := range so.Spec.Triggers {
@@ -463,7 +464,8 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 			}
 		}
 	}
-	if s.Sample.LimitCurrent && s.Sample.Limit == "TooManyReplicas" {
+	atFloor := s.Sample.Limit == "TooFewReplicas" && cpuFloorEligible(*c)
+	if s.Sample.LimitCurrent && (s.Sample.Limit == "TooManyReplicas" || atFloor) {
 		if c.CeilingMetric != nil {
 			s.Sample.CeilingReading = c.CeilingMetric.current(selected, c.Owner)
 		}

@@ -259,7 +259,7 @@ func applyPairCeiling(r *Result, window []Sample) {
 		return
 	}
 	r.Proposed = pointer(candidate)
-	r.scoreCeiling(window)
+	r.scoreReplicaWindow(window)
 	r.From = window[0].At
 	r.Points = controllerPoints(window)
 	r.Reason = fmt.Sprintf("At %d ready replicas for five minutes, the HPA was limited and the two trigger readings supported a ceiling of %d.", c.Max, candidate)

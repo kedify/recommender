@@ -15,7 +15,7 @@ func (r *Result) scoreEpisodes(observation string) {
 // Ceiling evidence is already continuous for five minutes. Discount the largest
 // unobserved interval; densely sampled, fresh but constant values cannot earn a
 // score because they never pass the ceiling rule.
-func (r *Result) scoreCeiling(window []Sample) {
+func (r *Result) scoreReplicaWindow(window []Sample) {
 	var gap int64
 	for i := 1; i < len(window); i++ {
 		gap = max(gap, window[i].At-window[i-1].At)

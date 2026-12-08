@@ -318,7 +318,7 @@ func applyCeiling(r *Result, limited []Sample) {
 		}
 	}
 	r.Proposed = pointer(candidate)
-	r.scoreCeiling(window)
+	r.scoreReplicaWindow(window)
 	if m.Kind == cpuUtilization {
 		r.Reason = fmt.Sprintf("At %d ready replicas, CPU stayed above the %d%% target and the HPA repeatedly requested at least one more worker.", c.Max, m.Target)
 	} else if m.RabbitReady {
