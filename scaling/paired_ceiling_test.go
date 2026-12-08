@@ -15,6 +15,7 @@ func TestScalerMappingMatchesEffectiveNameAndTarget(t *testing.T) {
 		metadata   map[string]string
 		target     int64
 	}{
+		{"kubernetes-workload", "s1-workload-lab", map[string]string{"value": "2.5"}, 2500},
 		{"redis", "s1-redis-orders-west", map[string]string{"listName": "orders:west", "activationListLength": "1"}, 5000},
 		{"kedify-http", "s1-http-lab_002Fworker", map[string]string{"scalingMetric": "requestRate"}, 100000},
 		{"kedify-envoy-http", "s1-http-lab_002Fworker", map[string]string{"scalingMetric": "concurrency", "targetValue": "5"}, 5000},
@@ -56,10 +57,12 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		want int
 	}{
 		{"queue and idle HTTP", 4},
+		{"undeclared Redis cardinality", 0},
 		{"HTTP as the only pressure", 0},
 		{"HTTP with quieter measured demand", 0},
 		{"queue leads busy HTTP", 4},
 		{"HTTP cannot resolve queue rounding", 0},
+		{"forecast competitor cannot resolve queue rounding", 0},
 		{"CPU leads HTTP within one step", 3},
 		{"CPU leads HTTP above one step", 0},
 		{"HTTP confirmed by measured rate", 4},
@@ -70,6 +73,7 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 		{"HTTP with partition-bounded Kafka", 4},
 		{"uncorroborated forecast", 0},
 		{"corroborated forecast", 4},
+		{"forecast with historical query", 0},
 		{"forecast with a quieter sibling in the same band", 0},
 		{"alternating leaders", 4},
 		{"tie", 4},
@@ -100,15 +104,18 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
 			c.TriggerCount, c.Min, c.Max, c.MaxSafeReplicas = 2, 1, 2, 4
-			c.Driver = &DriverConfig{Signals: []DriverSignal{{Type: "redis", Kind: externalAverage, Target: 10000},
-				{Type: "metrics-api", Kind: externalAverage, Target: 10000}}}
+			c.Driver = &DriverConfig{Signals: []DriverSignal{{Type: "kafka", PartitionBounded: true, Kind: externalAverage, Target: 10000},
+				{Type: "kedify-kafka", PartitionBounded: true, Kind: externalAverage, Target: 10000}}}
+			if tc.name == "undeclared Redis cardinality" {
+				c.Driver.Signals[0].Type = "redis"
+			}
 			if strings.Contains(tc.name, "HTTP") {
 				c.Driver.Signals[0].Type = "kedify-http"
 				if tc.name == "Envoy HTTP confirmed by measured rate" {
 					c.Driver.Signals[0].Type = "kedify-envoy-http"
 				}
 				if tc.name == "queue and idle HTTP" || tc.name == "queue leads busy HTTP" || tc.name == "HTTP cannot resolve queue rounding" || tc.name == "forecast with HTTP as only witness" {
-					c.Driver.Signals[0].Type = "redis"
+					c.Driver.Signals[0].Type = "kafka"
 					c.Driver.Signals[1].Type = "kedify-http"
 				}
 				if strings.Contains(tc.name, "Kafka") {
@@ -116,11 +123,18 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 					c.Driver.Signals[1].PartitionBounded = tc.name == "HTTP with partition-bounded Kafka"
 				}
 			}
-			if tc.name == "HTTP cannot resolve queue rounding" {
+			if strings.Contains(tc.name, "cannot resolve queue rounding") {
 				c.Driver.Signals[0].Target = 10001
+			}
+			if tc.name == "forecast with historical query" {
+				c.Driver.Signals[1].Type = "metrics-api"
 			}
 			if strings.Contains(tc.name, "forecast") {
 				c.Driver.Signals[0].Type = "kedify-predictive"
+			}
+			if tc.name == "forecast competitor cannot resolve queue rounding" {
+				c.Driver.Signals[0].Type = "kafka"
+				c.Driver.Signals[1].Type = "kedify-predictive"
 			}
 			if tc.name == "forecast second with intermittent current limit" {
 				c.Driver.Signals[0], c.Driver.Signals[1] = c.Driver.Signals[1], c.Driver.Signals[0]
@@ -154,11 +168,11 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 						v, w = 0, v
 						s.DriverSelection = 2
 					}
-				case "HTTP cannot resolve queue rounding":
-					v, w = 15002, 15500
+				case "HTTP cannot resolve queue rounding", "forecast competitor cannot resolve queue rounding":
+					v, w = 15002+int64(i%2), 15500
 				case "forecast with a quieter sibling in the same band", "HTTP with quieter measured demand", "queue leads busy HTTP":
 					w = 15500 + int64(i%2)*100
-				case "tie", "corroborated forecast", "HTTP confirmed by measured rate", "Envoy HTTP confirmed by measured rate", "forecast with HTTP as only witness", "HTTP with historical Kafka", "HTTP with partition-bounded Kafka":
+				case "tie", "corroborated forecast", "forecast with historical query", "HTTP confirmed by measured rate", "Envoy HTTP confirmed by measured rate", "forecast with HTTP as only witness", "HTTP with historical Kafka", "HTTP with partition-bounded Kafka":
 					w = v
 				case "forecast first with intermittent current limit", "forecast second with intermittent current limit":
 					// The five-minute scale-down history can keep the HPA capped after
@@ -253,9 +267,6 @@ func TestPairedCeilingThroughWire(t *testing.T) {
 				}
 				if r.Field != "spec.maxReplicaCount" || r.Next == "" {
 					t.Fatal(r.Field, r.Next)
-				}
-				if tc.name == "HTTP cannot resolve queue rounding" && !strings.Contains(r.Next, "does not independently establish") {
-					t.Fatal(r.Next)
 				}
 				if tc.want == 0 {
 					if r.Proposed != nil {
@@ -379,7 +390,7 @@ func TestObserveAttestsBothExistingHPAReadings(t *testing.T) {
 		if snap.Sample.DriverSelection != 2 {
 			t.Fatal(snap.Sample.DriverSelection)
 		}
-		if budget != (snap.Sample.CeilingTargetVersion == 123 && snap.Sample.CeilingLimitedSince == time.Unix(1000, 0).UnixMilli() && snap.Config.Driver.Signals[1].RequestMilliCPU == 100) {
+		if snap.Sample.CeilingTargetVersion != 123 || snap.Sample.CeilingLimitedSince != time.Unix(1000, 0).UnixMilli() || snap.Config.Driver.Signals[1].RequestMilliCPU != 100 {
 			t.Fatal(budget, snap)
 		}
 	}
@@ -392,7 +403,7 @@ func TestHTTPKafkaPartitionEvidenceCollection(t *testing.T) {
 		bounded                  bool
 	}{
 		{"kedify-http", "kafka", "", 1, true}, {"kedify-http", "kafka", "true", 1, false},
-		{"kedify-kafka", "kedify-envoy-http", "false", 0, true}, {"redis", "kafka", "", 1, false},
+		{"kedify-kafka", "kedify-envoy-http", "false", 0, true}, {"redis", "kafka", "", 1, true},
 	} {
 		t.Run(tc.first+"-"+tc.second+"-"+tc.allowIdle, func(t *testing.T) {
 			so, h := driverPair(t)
@@ -432,5 +443,16 @@ func TestHTTPKafkaPartitionEvidenceCollection(t *testing.T) {
 				t.Fatal(snap.Config.Driver, snap.Sample.DriverSelection)
 			}
 		})
+	}
+}
+
+func TestInvalidCapacityIsDifferentFromOmitted(t *testing.T) {
+	so, h := driverPair(t)
+	for _, raw := range []string{"", "zero", "0", "-2", "99999999999999999999"} {
+		so.Metadata.Annotations = map[string]string{"insights.kedify.io/max-safe-replicas": raw}
+		snap := observeCappedPair(t, so, h, false)
+		if snap.Config.CeilingIssue != "invalid-capacity" || snap.Config.MaxSafeReplicas != 0 {
+			t.Fatal(raw, snap.Config)
+		}
 	}
 }

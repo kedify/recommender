@@ -41,7 +41,7 @@ func TestHTTPInventoryReadBudget(t *testing.T) {
 		live     int
 		verified bool
 	}{
-		{"two candidates", 1, true}, {"restricted", 4, true}, {"below cap", 0, false}, {"unknown fleet", 0, false}, {"restarted", 0, false}, {"older producer", 0, false}, {"missing gateway", 0, false}, {"unapproved", 0, false}, {"different demand", 0, false}, {"slice changed", 1, false}, {"restricted hold", 3, false},
+		{"two candidates", 1, true}, {"optional limit absent", 1, true}, {"restricted", 4, true}, {"below cap", 0, false}, {"unknown fleet", 0, false}, {"restarted", 0, false}, {"older producer", 0, false}, {"missing gateway", 0, false}, {"unapproved", 0, false}, {"different demand", 0, false}, {"slice changed", 1, false}, {"restricted hold", 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := controllerSample(1000, true, 1, 2, 2)
@@ -54,6 +54,8 @@ func TestHTTPInventoryReadBudget(t *testing.T) {
 				s.LimitCurrent = false
 			case "unknown fleet":
 				c.CeilingMetric.HTTPScaler = "kedify-envoy-http"
+			case "optional limit absent":
+				c.MaxSafeReplicas = 0
 			case "unapproved":
 				c.MaxSafeReplicas = 2
 			}
@@ -118,4 +120,11 @@ func TestHTTPInventoryReadBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUnannotatedIdleHTTPDoesNoIO(t *testing.T) {
+	unexpected := func(context.Context, string, any) error { t.Fatal("unexpected Kubernetes read"); return nil }
+	fetch := func(context.Context, HTTPPod, string, any) error { t.Fatal("unexpected interceptor read"); return nil }
+	snapshots := []Snapshot{{Config: Config{TriggerCount: 1, CeilingMetric: &CeilingMetric{HTTPScaler: "kedify-http"}}}}
+	new(HTTPSampler).CollectWithInventory(t.Context(), unexpected, unexpected, fetch, "keda", snapshots, time.Now)
 }

@@ -24,9 +24,9 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var so object
-			so.Metadata = meta{Name: owner, Namespace: ns, UID: "so", Generation: 1, Annotations: map[string]string{"insights.kedify.io/queue-consumer": "exclusive", "insights.kedify.io/queue-wait-seconds": "30"}}
+			so.Metadata = meta{Name: owner, Namespace: ns, UID: "so", Generation: 1}
 			if tc.name == "class switch" {
-				so.Metadata.Annotations["autoscaling.kedify.io/class"] = "kpa"
+				so.Metadata.Annotations = map[string]string{"autoscaling.kedify.io/class": "kpa"}
 			}
 			so.Spec.ScaleTargetRef = ref{Name: "worker"}
 			so.Spec.Triggers = []trigger{{Type: "redis", Metadata: map[string]string{"listName": "items", "listLength": "2", "activationListLength": "1"}}}
@@ -165,7 +165,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 			}
 			if tc.want == "" {
 				s := snaps[0]
-				if !s.Config.Mapped || s.Config.Min != 0 || s.Config.Max != 100 || s.Config.CooldownSeconds != 300 || s.Config.ScaleDownSeconds != nil || s.Sample.Raw == nil || *s.Sample.Raw != 0 || s.Sample.Average != nil {
+				if !s.Config.ReactiveActivation || !s.Config.Mapped || s.Config.Min != 0 || s.Config.Max != 100 || s.Config.CooldownSeconds != 300 || s.Config.ScaleDownSeconds != nil || s.Sample.Raw == nil || *s.Sample.Raw != 0 || s.Sample.Average != nil {
 					t.Fatalf("default or metric semantics: %+v", s)
 				}
 			}

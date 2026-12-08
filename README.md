@@ -478,3 +478,18 @@ as specified in `go.mod`.
 Run `GOTOOLCHAIN=go1.27.4 go test ./...` and
 `GOTOOLCHAIN=go1.27.4 make lint` to validate changes. The lint version in the
 Makefile follows the CI pin.
+
+### ScaledObject recommendations
+
+A numeric replica ceiling requires an owned, continuously limited HPA with ready workers, a stable target and fresh readings that agree on one count over five minutes. Supported inputs include CPU utilization, partition-bounded Kafka lag, verified managed HTTP measurements and the ready count of one literal RabbitMQ queue over HTTP. For RabbitMQ, use `QueueLength` with `excludeUnacknowledged: "true"`. The proposed increase assumes another worker can consume from that queue. Redis cardinality, an arbitrary query, a ratio or a forecast alone cannot establish parallel work.
+
+The optional ScaledObject annotation `insights.kedify.io/max-safe-replicas` records a positive owner limit. Without it, review downstream capacity, quota and cost. A malformed limit or a count above an explicit limit leaves the setting open for investigation.
+
+A repeated singleton Redis wait can suggest waking on the first item. Three comparable cold returns can suggest a longer scale-to-zero cooldown and show the extra idle time per return. A positive minimum can make an explicit cooldown redundant.
+
+A minimum of zero can move to one after at least three measured cold returns with irregular idle gaps on a verified Redis list, RabbitMQ ready queue or supported Kafka lag trigger. The review shows how long workers stayed unready and how much observed idle time would carry the cost of a warm worker. The warm-worker suggestion requires that the shortest cooldown extension covering a majority of completed returns would already pay for at least two thirds of the sampled time at zero, including the current idle interval.
+
+For a single whole-pod CPU utilization trigger, three consecutive load cycles of at least five minutes each can support lowering a positive minimum by one. All workers must be ready and the HPA must consistently request fewer. Even the observed peak, rounded upward and shared across one fewer worker, must fit the configured CPU target. The minimum stays at least one. Confidence describes the observations. Separate warnings explain idle cost or reduced spare capacity.
+
+
+Reviewable edits include an evidence confidence score and explanation. For a ceiling, the score is 95 times the fraction of the window outside its largest sampling gap. RabbitMQ scores at most 85 because parallel consumption is assumed. For repeated activation or cooldown episodes, the score is 95 times the number of completed episodes divided by that number plus one. Structural cooldown removal scores 95. Scores are rounded down and describe observed support for the edit. Capacity and operational tradeoffs appear separately. Investigations omit the score.

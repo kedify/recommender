@@ -55,6 +55,10 @@ func matchesExternalSettings(so object, index int, t trigger, name string, targe
 	switch t.Type {
 	case "redis":
 		key, prefix, threshold = meta["listName"], "redis-", integerTarget(meta, "listLength", 5)
+	case "kubernetes-workload":
+		return so.Metadata.Namespace != "" && name == fmt.Sprintf("s%d-workload-%s", index, so.Metadata.Namespace) && target == metricMilli(meta["value"])
+	case "prometheus":
+		return name == fmt.Sprintf("s%d-prometheus", index) && target == metricMilli(meta["threshold"])
 	case "metrics-api":
 		key, prefix, threshold = meta["valueLocation"], "metric-api-", metricMilli(meta["targetValue"])
 	case "kedify-predictive":

@@ -3,6 +3,7 @@ package scaling
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,6 +37,7 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 	for _, cpu := range []bool{false, true} {
 		var so object
 		so.Metadata.Name = "worker"
+		so.Metadata.Generation = 1
 		var h controller
 		var d deployment
 		if err := json.Unmarshal([]byte(`{"spec":{"template":{"spec":{"containers":[{"name":"worker","resources":{"requests":{"cpu":"100m"}}}]}}}}`), &d); err != nil {
@@ -47,9 +49,9 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
-			so.Spec.Triggers = []trigger{{Type: "metrics-api", MetricType: "AverageValue", Metadata: map[string]string{"valueLocation": "depth", "targetValue": "10"}}}
-			so.Status.ExternalMetricNames = []string{"s0-metric-api-depth"}
-			if err := json.Unmarshal([]byte(`{"spec":{"metrics":[{"type":"External","external":{"metric":{"name":"s0-metric-api-depth","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"target":{"type":"AverageValue","averageValue":"10"}}}]},"status":{"currentMetrics":[{"type":"External","external":{"metric":{"name":"s0-metric-api-depth","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"current":{"averageValue":"14500m"}}}]}}`), &h); err != nil {
+			so.Spec.Triggers = []trigger{{Type: "kafka", MetricType: "AverageValue", Metadata: map[string]string{"topic": "depth", "lagThreshold": "10"}}}
+			so.Status.ExternalMetricNames = []string{"s0-kafka-depth"}
+			if err := json.Unmarshal([]byte(`{"spec":{"metrics":[{"type":"External","external":{"metric":{"name":"s0-kafka-depth","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"target":{"type":"AverageValue","averageValue":"10"}}}]},"status":{"currentMetrics":[{"type":"External","external":{"metric":{"name":"s0-kafka-depth","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"current":{"averageValue":"14500m"}}}]}}`), &h); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -67,11 +69,11 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 				t.Fatal("missing request")
 			}
 		} else {
-			so.Spec.Triggers[0].Metadata["targetValue"] = "20"
+			so.Spec.Triggers[0].Metadata["lagThreshold"] = "20"
 			if ceilingMetric(so, h, d) != nil {
 				t.Fatal("accepted previous generated HPA target")
 			}
-			so.Spec.Triggers[0].Metadata["targetValue"] = "10"
+			so.Spec.Triggers[0].Metadata["lagThreshold"] = "10"
 			h.Status.CurrentMetrics[0].External.Metric.Selector.MatchLabels["scaledobject.keda.sh/name"] = "other"
 			if m.current(h, "worker") != nil {
 				t.Fatal("unrelated status metric")
@@ -100,13 +102,31 @@ func TestCeilingUsesMatchingGeneratedMetric(t *testing.T) {
 }
 
 func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
-	for _, mode := range []string{"numeric", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
+	for _, mode := range []string{"numeric", "legacy exclusive Redis", "legacy shared Redis", "legacy Redis target mismatch", "OTel in http namespace", "legacy rabbit ratio", "legacy untyped query", "explicit HTTP mode", "legacy http", "legacy envoy http", "legacy forecast", "legacy kafka", "rising", "falling", "shifted transition", "cpu numeric", "cpu larger", "no budget", "budget too low", "missing reading", "different demand", "frozen status", "stale latest", "wrong denominator", "two triggers", "target changed", "interrupted condition", "historical bound breaks"} {
 		t.Run(mode, func(t *testing.T) {
 			in := genericInput()
 			c := &in.Config
 			c.Max = 4
 			c.MaxSafeReplicas = 7
-			c.CeilingMetric = &CeilingMetric{Kind: externalAverage, Name: "s0-metric-api-depth", Target: 10000}
+			c.CeilingMetric = &CeilingMetric{Kind: externalAverage, Name: "s0-kafka-depth", Target: 10000, PartitionBounded: true}
+			if mode == "OTel in http namespace" {
+				c.Namespace = "http"
+				c.CeilingMetric.Name = "s0-http-" + c.Owner
+			}
+			if strings.HasPrefix(mode, "legacy ") {
+				c.CeilingMetric.PartitionBounded = false
+			}
+			if strings.Contains(mode, "Redis") {
+				c.CeilingMetric.Name = "s0-redis-orders"
+				c.RedisExtension, c.Mapped = true, true
+				c.Metric, c.TargetItems = c.CeilingMetric.Name, 10
+				if mode == "legacy Redis target mismatch" {
+					c.TargetItems++
+				}
+			}
+			if mode == "legacy rabbit ratio" {
+				c.CeilingMetric.Name = "s0-rabbitmq-work"
+			}
 			if mode == "cpu numeric" || mode == "cpu larger" {
 				c.CeilingMetric = &CeilingMetric{Kind: cpuUtilization, Name: "cpu", Target: 50, RequestMilliCPU: 100}
 			}
@@ -194,18 +214,21 @@ func TestCeilingProposalAndHoldsRoundTrip(t *testing.T) {
 				}
 				return
 			}
+			if strings.Contains(mode, "Redis") && len(got) == 2 && got[1].Setting == "redis-activation" {
+				got = got[:1]
+			}
 			if len(got) != 1 || got[0].Setting != ReplicaCeiling || got[0].Field != "spec.maxReplicaCount" {
 				t.Fatal(got)
 			}
-			if mode == "numeric" || mode == "cpu numeric" {
+			if mode == "numeric" || mode == "no budget" || mode == "cpu numeric" {
 				want := 6
 				if mode == "cpu numeric" {
 					want = 5
 				}
-				if got[0].Proposed == nil || *got[0].Proposed != want {
+				if got[0].Proposed == nil || *got[0].Proposed != want || got[0].Confidence == nil || *got[0].Confidence != 85 || got[0].ConfidenceReason == "" {
 					t.Fatal(got[0].Next)
 				}
-			} else if got[0].Proposed != nil || got[0].Next == "" {
+			} else if got[0].Proposed != nil || got[0].Confidence != nil || got[0].Next == "" {
 				t.Fatal(mode, got[0].Next)
 			}
 		})

@@ -14,6 +14,9 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 		return false
 	}
 	selected := s.DriverSelection - 1
+	if !pairDemandKnown(c, s) {
+		return false
+	}
 	for i, signal := range c.Driver.Signals {
 		t := so.Spec.Triggers[i]
 		switch signal.Kind {
@@ -37,6 +40,28 @@ func pairProof(so object, h controller, snap Snapshot) bool {
 		}
 	}
 	return true
+}
+
+// Only partition-bounded Kafka and CPU can independently establish measured
+// pressure in a pair. A leading forecast or HTTP metric requires a measured
+// external witness. An opaque competitor cannot narrow a rounded count.
+func pairDemandKnown(c Config, s Sample) bool {
+	selected := s.DriverSelection - 1
+	leader, other := c.Driver.Signals[selected], c.Driver.Signals[1-selected]
+	boundedLag := isKafkaScaler(other.Type) && other.PartitionBounded
+	switch {
+	case needsMeasuredPeer(leader.Type):
+		return boundedLag
+	case leader.Type == "cpu":
+		return true
+	case !isKafkaScaler(leader.Type) || !leader.PartitionBounded:
+		return false
+	case boundedLag:
+		return true
+	default:
+		low, high, ok := externalBand(c.Max, *s.DriverReadings[selected], leader.Target)
+		return ok && low == high
+	}
 }
 
 // A high-error forecast can return a fixed substitute. Only accept a forecast
@@ -175,6 +200,10 @@ func applyPairCeiling(r *Result, window []Sample) {
 	leastSelectedPressure := math.Inf(1)
 	var greatestMeasured float64
 	for i, s := range window {
+		if driverIndex(c.Driver, s) != 0 && !pairDemandKnown(c, s) {
+			r.Next = "The selected trigger and its peer do not independently establish a higher count. Check demand units, Kafka partition capacity and forecasts."
+			return
+		}
 		if !stableCeilingSample(c, s, window[0]) || driverIndex(c.Driver, s) == 0 {
 			r.Next = "Verify both fresh HPA readings, a stable Deployment and uninterrupted maximum pressure. Check CPU requests, forecast fallback and Kafka idle-consumer settings."
 			return
@@ -189,22 +218,12 @@ func applyPairCeiling(r *Result, window []Sample) {
 		leader := c.Driver.Signals[selected].Type
 		other := c.Driver.Signals[1-selected]
 		needsPeer := needsMeasuredPeer(leader)
-		if isHTTPScaler(leader) && isKafkaScaler(other.Type) && !other.PartitionBounded {
-			r.Next = "Verify Kafka partition capacity before using lag to corroborate the HTTP reading."
-			return
-		}
 		if needsPeer && !measuredExternalSupports(c, s, 1-selected, candidate) {
 			if isHTTPScaler(leader) {
 				r.Next = "The HTTP HPA reading can combine request rate and concurrency. A separately measured external trigger must support the same ceiling."
 				return
 			}
 			r.Next = "The forecast reached the cap. Wait for a measured external trigger to support the same increase."
-			return
-		}
-		// An ambiguous HTTP competitor must not resolve the named measured
-		// leader's rounding interval.
-		if isHTTPScaler(other.Type) && !needsPeer && c.Driver.Signals[selected].Kind == externalAverage && !measuredExternalSupports(c, s, selected, candidate) {
-			r.Next = "The measured trigger's rounded reading does not independently establish a higher ceiling."
 			return
 		}
 		if needsPeer {
@@ -236,13 +255,13 @@ func applyPairCeiling(r *Result, window []Sample) {
 			return
 		}
 	}
-	if candidate > c.MaxSafeReplicas {
-		r.Next = fmt.Sprintf("Demand points to %d replicas, above the workload's approved ceiling of %d.", candidate, c.MaxSafeReplicas)
+	if !ceilingPermitted(r, candidate) {
 		return
 	}
+	r.Proposed = pointer(candidate)
+	r.scoreReplicaWindow(window)
 	r.From = window[0].At
 	r.Points = controllerPoints(window)
-	r.Proposed = pointer(candidate)
 	r.Reason = fmt.Sprintf("At %d ready replicas for five minutes, the HPA was limited and the two trigger readings supported a ceiling of %d.", c.Max, candidate)
 	for i, signal := range c.Driver.Signals {
 		if isHTTPScaler(signal.Type) {
@@ -250,7 +269,6 @@ func applyPairCeiling(r *Result, window []Sample) {
 			break
 		}
 	}
-	r.Next = fmt.Sprintf("Review spec.maxReplicaCount within the approved ceiling of %d. Recheck demand after the change.", c.MaxSafeReplicas)
 }
 
 func stableCeilingSample(c Config, s, first Sample) bool {
