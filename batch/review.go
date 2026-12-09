@@ -109,10 +109,11 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 	proposal := owner.Request + owner.Request/4
 	supported := proposal > owner.Request && owner.Request > 0 && owner.Request <= 1<<50
 	seen := map[string]bool{}
-	mixedInput := false
+	podJobs := map[string]string{}
+	var inputMismatch, comparable, firstWork, workMismatch string
 	conflictingIdentity := false
 	var completedWork *int64
-	mixedWork := false
+
 	ordered := slices.Clone(runs)
 	slices.SortFunc(ordered, compareRuns)
 	inWindow := ordered[:0]
@@ -125,20 +126,34 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 			continue
 		}
 		seen[run.UID] = true
+		for _, p := range run.Pods {
+			if p.UID == "" {
+				continue
+			}
+			if job, known := podJobs[p.UID]; known && job != run.UID {
+				conflictingIdentity = true
+			}
+			podJobs[p.UID] = run.UID
+		}
 		inWindow = append(inWindow, run)
 		if run.Input != owner.Input {
 			r.OtherInputs++
-			mixedInput = mixedInput || run.Release == owner.Release
+			if run.Release == owner.Release && inputMismatch == "" {
+				inputMismatch = run.UID
+			}
 			continue
 		}
 		if run.Release != owner.Release {
 			r.OtherRevisions++
 			continue
 		}
+		if comparable == "" {
+			comparable = run.UID
+		}
 		switch run.Outcome {
 		case "succeeded":
 			r.Successful++
-			if d := run.End - run.Created; d > 0 && run.End <= at {
+			if d := run.End - run.Created; run.Created > 0 && d > 0 && run.End <= at {
 				if r.FastestMS == 0 || d < r.FastestMS {
 					r.FastestMS = d
 				}
@@ -167,21 +182,29 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 		}
 		p := run.Pods[0]
 		if p.CompletedWork != nil {
-			if completedWork != nil && *completedWork != *p.CompletedWork {
-				mixedWork = true
+			if completedWork == nil {
+				completedWork = p.CompletedWork
+				firstWork = run.UID
+			} else if *completedWork != *p.CompletedWork && workMismatch == "" {
+				workMismatch = run.UID
 			}
-			completedWork = p.CompletedWork
 		}
 		if p.UID != "" && p.MatchesTemplate && p.Succeeded && !p.OOM && p.Restarts == 0 && p.Request == owner.Request && p.ObservedMemory >= proposal && p.Created >= run.Created && p.Scheduled >= p.Created && p.Started >= p.Scheduled && p.Finished > p.Started && p.Finished <= run.End {
 			r.Qualified++
 		}
 	}
-	r.Runs = inspectableRuns(inWindow, owner.Cohort)
+	var witnesses []string
+	if inputMismatch != "" {
+		witnesses = []string{inputMismatch, comparable}
+	} else if workMismatch != "" {
+		witnesses = []string{firstWork, workMismatch}
+	}
+	r.Runs = inspectableRuns(inWindow, owner.Cohort, witnesses)
 	r.Omitted = len(inWindow) - len(r.Runs)
 	switch {
 	case owner.UID == "" || owner.Container == "" || owner.Release == "" || owner.ObservedAt <= 0 || owner.ObservedAt < at-FreshnessMS || owner.ObservedAt > at || owner.CompleteSince <= 0:
 		r.Reason = "Hold until the current owner, template and collection history are confirmed."
-	case mixedInput || mixedWork:
+	case inputMismatch != "" || workMismatch != "":
 		r.Reason = "Hold because different inputs or completed work were observed at this template."
 	case owner.Input == "":
 		r.Reason = "Hold until a fixed input class is identified."
@@ -206,17 +229,23 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 
 // Keep current activity visible and reserve detail slots for the failures
 // behind the hold. The input is already deduplicated and ordered newest first.
-func inspectableRuns(runs []Run, cohort Cohort) []Run {
+func inspectableRuns(runs []Run, cohort Cohort, witnesses []string) []Run {
 	if len(runs) <= MaxDetails {
 		return append([]Run(nil), runs...)
 	}
-	var failed, retried, other []Run
+	var mixed, failed, incomplete, missingUsage, retried, other []Run
 	for _, run := range runs[1:] {
 		group := &other
-		if run.Cohort == cohort {
+		if slices.Contains(witnesses, run.UID) {
+			group = &mixed
+		} else if run.Cohort == cohort {
 			switch {
 			case run.Outcome == "failed" || run.Outcome == "deadline":
 				group = &failed
+			case run.Outcome != "succeeded":
+				group = &incomplete
+			case !slices.ContainsFunc(run.Pods, func(p Pod) bool { return p.ObservedMemory > 0 }):
+				group = &missingUsage
 			case run.FailedPods > 0 || slices.ContainsFunc(run.Pods, func(p Pod) bool { return p.OOM || p.Restarts > 0 }):
 				group = &retried
 			}
@@ -227,7 +256,7 @@ func inspectableRuns(runs []Run, cohort Cohort) []Run {
 	}
 	details := make([]Run, 1, MaxDetails)
 	details[0] = runs[0]
-	for _, group := range [][]Run{failed, retried, other} {
+	for _, group := range [][]Run{mixed, failed, incomplete, missingUsage, retried, other} {
 		details = append(details, group[:min(len(group), MaxDetails-len(details))]...)
 	}
 	slices.SortFunc(details, compareRuns)

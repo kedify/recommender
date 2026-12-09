@@ -81,7 +81,7 @@ func TestNativeIncompleteAndAsOfCutoff(t *testing.T) {
 	add(8200, "outcome", 1)
 	labels["podUID"] = "pod"
 	add(10000, "observed_memory_bytes", 180)
-	if got := n.Reviews(1, 9300)[0]; got.MissingUsage != 1 || len(got.Runs[0].Pods) != 0 || got.ProposedRequest != 0 {
+	if got := n.Reviews(1, 9300)[0]; got.MissingUsage != 1 || len(got.Runs[0].Pods) != 1 || got.Runs[0].Pods[0].ObservedMemory != 0 || got.ProposedRequest != 0 {
 		t.Fatalf("future Pod: %+v", got)
 	}
 	delete(labels, "podUID")
@@ -90,5 +90,81 @@ func TestNativeIncompleteAndAsOfCutoff(t *testing.T) {
 	add(10000, "end_ms", 9600)
 	if got := n.Reviews(1, 9300)[0]; got.Incomplete != 1 || got.Successful != 0 || len(got.Runs) != 1 {
 		t.Fatalf("later delivery hid incomplete execution: %+v", got)
+	}
+}
+
+func TestPartialFutureJobAndConflictingPod(t *testing.T) {
+	for _, first := range []float64{0, 1} {
+		var n Native
+		labels := map[string]string{"namespace": "ns", "workloadKind": "CronJob", "workloadName": "pages", "workloadUID": "parent", "container": "worker", "release": "current", "input": "fixed"}
+		add := func(at int64, k string, value float64) { labels["observation"] = k; n.Add(labels, at, value) }
+		add(9000, "current_request_bytes", 80)
+		add(9000, "complete_since_ms", 100)
+		labels["jobUID"] = "job"
+		labels["jobName"] = "one"
+		add(8200, "created_ms", 2000)
+		add(9400, "outcome", 1)
+		if r := n.Reviews(1, 9300)[0]; r.Incomplete != 1 || len(r.Runs) != 1 {
+			t.Fatalf("lost incomplete execution: %+v", r)
+		}
+		labels["podUID"] = "pod"
+		add(8100, "pod_matches_template", 1)
+		add(8100, "restarts", 0)
+		add(8100, "oom", first)
+		add(8100, "oom", 1-first)
+		add(8500, "observed_memory_bytes", 101)
+		p := n.Reviews(1, 9300)[0].Runs[0].Pods[0]
+		if p.MatchesTemplate || !p.OOM || p.ObservedMemory != 101 {
+			t.Fatalf("conflicting snapshot or lost peak: %+v", p)
+		}
+		add(9700, "pod_running", 0)
+		p = n.Reviews(1, 9300)[0].Runs[0].Pods[0]
+		if p.UID != "pod" || p.MatchesTemplate {
+			t.Fatalf("lost earlier attempt: %+v", p)
+		}
+	}
+}
+
+func TestNativeOwnerTieUsesOneWholeOwner(t *testing.T) {
+	var n Native
+	labels := map[string]string{"namespace": "ns", "workloadKind": "Job", "workloadName": "pages", "workloadUID": "owner", "container": "worker", "input": "fixed"}
+	for i, release := range []string{"z", "a"} {
+		labels["release"] = release
+		for k, v := range map[string]int{"owner_generation": i + 1, "current_request_bytes": 100 + i, "complete_since_ms": 1} {
+			labels["observation"] = k
+			n.Add(labels, 100, float64(v))
+		}
+	}
+	for range 100 {
+		r := n.Reviews(1, 100)[0]
+		if r.Release != "a" || r.OwnerGeneration != 2 || r.CurrentRequest != 101 || r.ProposedRequest != 0 {
+			t.Fatalf("inconsistent tied owner: %+v", r)
+		}
+	}
+}
+
+func TestReplacedOwnerCannotAuthorizeOlderCohort(t *testing.T) {
+	var n Native
+	labels := map[string]string{"namespace": "ns", "workloadKind": "Job", "workloadName": "pages", "workloadUID": "owner", "container": "worker", "input": "fixed", "release": "old"}
+	labels["observation"] = "complete_since_ms"
+	n.Add(labels, 8000, 1)
+	labels["release"] = "replacement"
+	n.Add(labels, 8200, 1)
+	n.Add(labels, 9400, 1)
+	r := n.Reviews(1, 9300)[0]
+	if r.Reason != "Hold until the current owner, template and collection history are confirmed." {
+		t.Fatal(r.Reason)
+	}
+}
+func TestNativeNamedAttemptMissingUIDHolds(t *testing.T) {
+	var n Native
+	labels := map[string]string{"namespace": "ns", "workloadKind": "Job", "workloadName": "pages", "workloadUID": "owner", "container": "worker", "input": "fixed", "release": "r", "observation": "complete_since_ms"}
+	n.Add(labels, 9000, 1)
+	labels["jobName"] = "unidentified"
+	labels["observation"] = "outcome"
+	n.Add(labels, 8000, 2)
+	r := n.Reviews(1, 9300)[0]
+	if r.Reason != "Hold because an execution was reported with conflicting identity." {
+		t.Fatal(r.Reason)
 	}
 }

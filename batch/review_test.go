@@ -50,6 +50,9 @@ func TestComparableExecutionGate(t *testing.T) {
 		{"different-admitted-request", func(r *Run) { r.Pods[0].Request = 79 }},
 		{"admitted-sidecar", func(r *Run) { r.Pods[0].MatchesTemplate = false }},
 		{"insufficient-peak", func(r *Run) { r.Pods[0].ObservedMemory = 90 }},
+		{"duplicate-pod", func(r *Run) { r.Pods[0].UID = "pod-0" }},
+		{"equal-limit", func(r *Run) { r.Limit = 100 }},
+		{"unset-limit", func(r *Run) { r.Limit = 0 }},
 		{"limit-bound", func(r *Run) { r.Limit = 99 }},
 		{"duplicate-job", func(r *Run) { r.UID = "0" }},
 	} {
@@ -140,6 +143,50 @@ func TestComparableFailuresAndRecoveredAttemptsOutrankOtherCohorts(t *testing.T)
 	for i, uid := range []string{"restart", "oom", "retried", "deadline"} {
 		if got.Runs[MaxDetails-4+i].UID != uid {
 			t.Fatalf("missing comparable attempt %s: %+v", uid, got.Runs)
+		}
+	}
+}
+
+func TestOldHoldReasonsRemainInspectable(t *testing.T) {
+	owner := Owner{Target: Target{UID: "owner", Container: "worker"}, Cohort: Cohort{"release", "fixed"}, Request: 80, CompleteSince: 1, ObservedAt: 50000}
+	for _, outcome := range []string{"incomplete", "succeeded"} {
+		var runs []Run
+		for i := range MaxDetails + 1 {
+			runs = append(runs, successfulRun(owner.Cohort, fmt.Sprint(i), 1000+int64(i)))
+		}
+		old := successfulRun(owner.Cohort, "old", 10)
+		old.Outcome = outcome
+		old.Pods = nil
+		runs = append(runs, old)
+		r := Evaluate(owner, runs, 1, 50000)
+		if r.ProposedRequest != 0 || len(r.Runs) != MaxDetails || r.Runs[MaxDetails-1].UID != "old" {
+			t.Fatalf("lost hold: %+v", r)
+		}
+	}
+	partial := successfulRun(owner.Cohort, "partial", 0)
+	if r := Evaluate(owner, []Run{partial}, 1, 50000); r.FastestMS != 0 || r.SlowestMS != 0 {
+		t.Fatalf("duration without creation: %+v", r)
+	}
+}
+
+func TestMixedInputOrWorkKeepsBothExamples(t *testing.T) {
+	owner := Owner{Target: Target{UID: "owner", Container: "worker"}, Cohort: Cohort{"release", "small"}, Request: 80, CompleteSince: 1, ObservedAt: 50000}
+	for _, mixedInput := range []bool{false, true} {
+		var runs []Run
+		one, two := int64(1), int64(2)
+		for i := range MaxDetails + 6 {
+			r := successfulRun(owner.Cohort, fmt.Sprint(i), 100+int64(i))
+			r.Pods[0].CompletedWork = &one
+			runs = append(runs, r)
+		}
+		if mixedInput {
+			runs[0].Input = "large"
+		} else {
+			runs[0].Pods[0].CompletedWork = &two
+		}
+		got := Evaluate(owner, runs, 1, 50000)
+		if got.ProposedRequest != 0 || len(got.Runs) != MaxDetails || got.Runs[len(got.Runs)-1].UID != "0" {
+			t.Fatalf("missing mixed-input/work example: %+v", got)
 		}
 	}
 }
