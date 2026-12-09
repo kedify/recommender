@@ -115,6 +115,7 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 	mixedWork := false
 	ordered := slices.Clone(runs)
 	slices.SortFunc(ordered, compareRuns)
+	inWindow := ordered[:0]
 	for _, run := range ordered {
 		if run.End != 0 && run.End < start || run.Created > at {
 			continue
@@ -124,11 +125,7 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 			continue
 		}
 		seen[run.UID] = true
-		if len(r.Runs) < MaxDetails {
-			r.Runs = append(r.Runs, run)
-		} else {
-			r.Omitted++
-		}
+		inWindow = append(inWindow, run)
 		if run.Input != owner.Input {
 			r.OtherInputs++
 			mixedInput = mixedInput || run.Release == owner.Release
@@ -179,6 +176,8 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 			r.Qualified++
 		}
 	}
+	r.Runs = inspectableRuns(inWindow, owner.Cohort)
+	r.Omitted = len(inWindow) - len(r.Runs)
 	switch {
 	case owner.UID == "" || owner.Container == "" || owner.Release == "" || owner.ObservedAt <= 0 || owner.ObservedAt < at-FreshnessMS || owner.ObservedAt > at || owner.CompleteSince <= 0:
 		r.Reason = "Hold until the current owner, template and collection history are confirmed."
@@ -203,6 +202,36 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 		r.Reason = fmt.Sprintf("Review a 25%% memory request increase. Each of %d comparable successful runs used at least the proposed reservation.", r.Qualified)
 	}
 	return r
+}
+
+// Keep current activity visible and reserve detail slots for the failures
+// behind the hold. The input is already deduplicated and ordered newest first.
+func inspectableRuns(runs []Run, cohort Cohort) []Run {
+	if len(runs) <= MaxDetails {
+		return append([]Run(nil), runs...)
+	}
+	var failed, retried, other []Run
+	for _, run := range runs[1:] {
+		group := &other
+		if run.Cohort == cohort {
+			switch {
+			case run.Outcome == "failed" || run.Outcome == "deadline":
+				group = &failed
+			case run.FailedPods > 0 || slices.ContainsFunc(run.Pods, func(p Pod) bool { return p.OOM || p.Restarts > 0 }):
+				group = &retried
+			}
+		}
+		if len(*group) < MaxDetails-1 {
+			*group = append(*group, run)
+		}
+	}
+	details := make([]Run, 1, MaxDetails)
+	details[0] = runs[0]
+	for _, group := range [][]Run{failed, retried, other} {
+		details = append(details, group[:min(len(group), MaxDetails-len(details))]...)
+	}
+	slices.SortFunc(details, compareRuns)
+	return details
 }
 
 func compareRuns(a, b Run) int {

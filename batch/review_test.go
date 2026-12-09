@@ -6,14 +6,22 @@ import (
 	"testing"
 )
 
+func successfulRun(cohort Cohort, uid string, at int64) Run {
+	return Run{
+		Cohort: cohort, UID: uid, Name: "run-" + uid, Created: at, End: at + 6000, Eligible: true,
+		Outcome: "succeeded", SucceededPods: 1, Request: 80, Limit: 200, CPURequestMilli: 100,
+		Pods: []Pod{{UID: "pod-" + uid, Created: at + 100, Scheduled: at + 1000, Started: at + 2000,
+			Finished: at + 5000, Request: 80, ObservedMemory: 110, MatchesTemplate: true, Succeeded: true}},
+	}
+}
+
 func TestComparableExecutionGate(t *testing.T) {
 	owner := Owner{Target: Target{Namespace: "ns", Kind: "CronJob", Name: "pages", UID: "parent", Container: "worker"}, Cohort: Cohort{"release-v1", "small"}, Request: 80, CompleteSince: 500, ObservedAt: 50_000}
 	baseline := func() []Run {
 		var runs []Run
 		for i := range 3 {
 			at := int64(1000 + i*10_000)
-			uid := fmt.Sprint(i)
-			runs = append(runs, Run{Cohort: owner.Cohort, UID: uid, Name: "run-" + uid, Created: at, End: at + 6000, Eligible: true, Outcome: "succeeded", SucceededPods: 1, Request: 80, Limit: 200, CPURequestMilli: 100, Pods: []Pod{{UID: "pod-" + uid, Created: at + 100, Scheduled: at + 1000, Started: at + 2000, Finished: at + 5000, Request: 80, ObservedMemory: 110, MatchesTemplate: true, Succeeded: true}}})
+			runs = append(runs, successfulRun(owner.Cohort, fmt.Sprint(i), at))
 		}
 		return runs
 	}
@@ -68,5 +76,70 @@ func TestComparableExecutionGate(t *testing.T) {
 	slices.Reverse(runs)
 	if review(owner, runs).Runs[0].UID != good.Runs[0].UID {
 		t.Fatal("unstable ordering")
+	}
+}
+
+func TestFailedExecutionsRemainInspectable(t *testing.T) {
+	owner := Owner{Target: Target{UID: "owner", Container: "worker"}, Cohort: Cohort{"v1", "fixed"}, Request: 80, ObservedAt: 300_000, CompleteSince: 1}
+	failed := Run{Cohort: owner.Cohort, UID: "failure", Created: 2, End: 3, Outcome: "failed", Pods: []Pod{{UID: "oom-pod", OOM: true}}}
+	deadline := Run{Cohort: owner.Cohort, UID: "deadline", Created: 4, End: 5, Outcome: "deadline", DeadlineSeconds: 30}
+	var runs []Run
+	for i := range MaxDetails {
+		runs = append(runs, successfulRun(owner.Cohort, fmt.Sprint(i), int64(1000+i*10_000)))
+	}
+	// A newer failure at another revision must not displace a comparable failure.
+	runs = append(runs, Run{Cohort: Cohort{"old", "fixed"}, UID: "unrelated", Created: 6, Outcome: "failed"})
+	if clean := Evaluate(owner, runs, 1, owner.ObservedAt); clean.ProposedRequest != 100 || clean.Qualified != MaxDetails {
+		t.Fatalf("comparable successes must support the proposal: %+v", clean)
+	}
+	got := Evaluate(owner, append(runs, failed, deadline), 1, owner.ObservedAt)
+	if len(got.Runs) != MaxDetails || got.Omitted != 3 || got.Failed != 2 || got.Qualified != MaxDetails || got.Successful != MaxDetails || got.OtherRevisions != 1 || got.ProposedRequest != 0 {
+		t.Fatalf("incorrect window counts or decision: %+v", got)
+	}
+	last := got.Runs[MaxDetails-2:]
+	if got.Runs[0].UID != fmt.Sprint(MaxDetails-1) || last[0].UID != deadline.UID || last[0].DeadlineSeconds != 30 || last[1].UID != failed.UID || len(last[1].Pods) != 1 || !last[1].Pods[0].OOM {
+		t.Fatalf("missing investigation details: %+v", got.Runs)
+	}
+}
+
+func TestFailureDetailOverflowKeepsLatestActivity(t *testing.T) {
+	owner := Owner{Cohort: Cohort{"v1", "fixed"}}
+	runs := []Run{
+		{Cohort: owner.Cohort, UID: "active", Created: 100, Outcome: "incomplete", Active: true},
+		{Cohort: owner.Cohort, UID: "recovered", Created: 80, Outcome: "succeeded", FailedPods: 1},
+	}
+	for i := range MaxDetails + 1 {
+		runs = append(runs, Run{Cohort: owner.Cohort, UID: fmt.Sprint(i), Created: int64(i + 1), Outcome: "failed"})
+	}
+	got := Evaluate(owner, runs, 1, 1000)
+	if len(got.Runs) != MaxDetails || got.Omitted != 3 || got.Failed != MaxDetails+1 || got.Incomplete != 1 || got.Runs[0].UID != "active" || got.Runs[MaxDetails-1].UID != "2" || !slices.IsSortedFunc(got.Runs, compareRuns) {
+		t.Fatalf("incorrect bounded details: %+v", got)
+	}
+}
+
+func TestComparableFailuresAndRecoveredAttemptsOutrankOtherCohorts(t *testing.T) {
+	cohort := Cohort{"v1", "fixed"}
+	runs := []Run{
+		{Cohort: cohort, UID: "latest", Created: 100, Outcome: "succeeded"},
+		{Cohort: cohort, UID: "deadline", Created: 1, Outcome: "deadline"},
+		{Cohort: cohort, UID: "retried", Created: 2, Outcome: "succeeded", FailedPods: 1},
+		{Cohort: cohort, UID: "oom", Created: 3, Outcome: "succeeded", Pods: []Pod{{UID: "lost-pod", OOM: true}}},
+		{Cohort: cohort, UID: "restart", Created: 4, Outcome: "succeeded", Pods: []Pod{{UID: "worker", Restarts: 1}}},
+	}
+	for i := range 2 * MaxDetails {
+		other := Cohort{"old", "fixed"}
+		if i%2 == 0 {
+			other = Cohort{"v1", "large"}
+		}
+		runs = append(runs, Run{Cohort: other, UID: fmt.Sprint(i), Created: int64(10 + i), Outcome: "failed"})
+	}
+	got := Evaluate(Owner{Cohort: cohort}, runs, 1, 1000)
+	if len(got.Runs) != MaxDetails || got.Omitted != len(runs)-MaxDetails || got.Failed != 1 {
+		t.Fatalf("unexpected detail accounting: %+v", got)
+	}
+	for i, uid := range []string{"restart", "oom", "retried", "deadline"} {
+		if got.Runs[MaxDetails-4+i].UID != uid {
+			t.Fatalf("missing comparable attempt %s: %+v", uid, got.Runs)
+		}
 	}
 }
