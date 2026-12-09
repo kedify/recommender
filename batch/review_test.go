@@ -190,3 +190,16 @@ func TestMixedInputOrWorkKeepsBothExamples(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedPodIdentityKeepsBothJobs(t *testing.T) {
+	owner := Owner{Target: Target{UID: "owner", Container: "worker"}, Cohort: Cohort{"release", "fixed"}, Request: 80, CompleteSince: 1, ObservedAt: 50000}
+	var runs []Run
+	for i := range MaxDetails + 6 {
+		runs = append(runs, successfulRun(owner.Cohort, fmt.Sprint(i), 100+int64(i)))
+	}
+	runs[0].Pods[0].UID = runs[1].Pods[0].UID
+	got := Evaluate(owner, runs, 1, owner.ObservedAt)
+	if got.ProposedRequest != 0 || len(got.Runs) != MaxDetails || got.Runs[MaxDetails-2].UID != "1" || got.Runs[MaxDetails-1].UID != "0" || got.Runs[MaxDetails-1].Pods[0].UID != got.Runs[MaxDetails-2].Pods[0].UID {
+		t.Fatalf("missing conflicting Jobs: %+v", got)
+	}
+}

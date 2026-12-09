@@ -112,6 +112,7 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 	podJobs := map[string]string{}
 	var inputMismatch, comparable, firstWork, workMismatch string
 	conflictingIdentity := false
+	var identityWitnesses []string
 	var completedWork *int64
 
 	ordered := slices.Clone(runs)
@@ -122,6 +123,9 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 			continue
 		}
 		if run.UID == "" || seen[run.UID] {
+			if run.UID != "" && len(identityWitnesses) == 0 {
+				identityWitnesses = []string{run.UID}
+			}
 			conflictingIdentity = true
 			continue
 		}
@@ -131,6 +135,9 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 				continue
 			}
 			if job, known := podJobs[p.UID]; known && job != run.UID {
+				if len(identityWitnesses) < 2 {
+					identityWitnesses = []string{job, run.UID}
+				}
 				conflictingIdentity = true
 			}
 			podJobs[p.UID] = run.UID
@@ -198,6 +205,8 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 		witnesses = []string{inputMismatch, comparable}
 	} else if workMismatch != "" {
 		witnesses = []string{firstWork, workMismatch}
+	} else if r.Failed == 0 && r.Incomplete == 0 {
+		witnesses = identityWitnesses
 	}
 	r.Runs = inspectableRuns(inWindow, owner.Cohort, witnesses)
 	r.Omitted = len(inWindow) - len(r.Runs)
@@ -233,11 +242,11 @@ func inspectableRuns(runs []Run, cohort Cohort, witnesses []string) []Run {
 	if len(runs) <= MaxDetails {
 		return append([]Run(nil), runs...)
 	}
-	var mixed, failed, incomplete, missingUsage, retried, other []Run
+	var witnessesToKeep, failed, incomplete, missingUsage, retried, other []Run
 	for _, run := range runs[1:] {
 		group := &other
 		if slices.Contains(witnesses, run.UID) {
-			group = &mixed
+			group = &witnessesToKeep
 		} else if run.Cohort == cohort {
 			switch {
 			case run.Outcome == "failed" || run.Outcome == "deadline":
@@ -256,7 +265,7 @@ func inspectableRuns(runs []Run, cohort Cohort, witnesses []string) []Run {
 	}
 	details := make([]Run, 1, MaxDetails)
 	details[0] = runs[0]
-	for _, group := range [][]Run{mixed, failed, incomplete, missingUsage, retried, other} {
+	for _, group := range [][]Run{witnessesToKeep, failed, incomplete, missingUsage, retried, other} {
 		details = append(details, group[:min(len(group), MaxDetails-len(details))]...)
 	}
 	slices.SortFunc(details, compareRuns)
