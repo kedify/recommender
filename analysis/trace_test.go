@@ -71,9 +71,22 @@ func TestDecisionTraceDispositions(t *testing.T) {
 	}
 }
 func TestSharedSampleNormalization(t *testing.T) {
-	values, err := NormalizeSamples(Series{Kind: SampleCPUCounterSeconds, Samples: []Sample{{Timestamp: 3000, Value: 1}, {Timestamp: 1000, Value: 10}, {Timestamp: 2000, Value: 12}, {Timestamp: 2000, Value: 12}}}, 1000, 3000)
-	if err != nil || len(values) != 2 || values[0].Value != 2000 || values[1].Value != 1000 {
+	samples := []Sample{
+		{Timestamp: 3000, Value: 1},
+		{Timestamp: 1000, Value: 10},
+		{Timestamp: 2000, Value: 12},
+		{Timestamp: 2000, Value: 12},
+		{Timestamp: 500, Value: 5},
+	}
+	series := Series{Kind: SampleCPUCounterSeconds, Samples: append([]Sample(nil), samples...)}
+	values, err := NormalizeSamples(series, 1000, 3000)
+	want := []Sample{{Timestamp: 2000, Value: 2000}, {Timestamp: 3000, Value: 1000}}
+	if err != nil || !reflect.DeepEqual(values, want) {
 		t.Fatalf("counter/reset normalization: %v %v", values, err)
+	}
+	values[0].Value = 0
+	if !reflect.DeepEqual(series.Samples, samples) {
+		t.Fatalf("normalization changed input: %v", series.Samples)
 	}
 }
 
