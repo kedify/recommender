@@ -16,7 +16,8 @@ func NormalizeSamples(s Series, start, end int64) ([]Sample, error) {
 	}
 	raw := append([]Sample(nil), s.Samples...)
 	sort.Slice(raw, func(i, j int) bool { return raw[i].Timestamp < raw[j].Timestamp })
-	clean := make([]Sample, 0, len(raw))
+	// Compact the private copy in place. Writes never pass the current sample.
+	clean := raw[:0]
 	for _, v := range raw {
 		if v.Timestamp < start || v.Timestamp > end {
 			continue
