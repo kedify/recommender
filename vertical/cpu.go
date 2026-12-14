@@ -20,7 +20,7 @@ type CPUInput struct {
 	At, StartedAt                                                          int64
 	Baseline, Applied, Allocated, Limit                                    int64
 	Min, Max                                                               int64 // Existing PRA constraints. Zero means absent.
-	TargetPercent                                                          int64
+	TargetPercent, ScaleUpPercent                                          int64
 	ConfirmedIncrease, Exclusive, OOMHistoryComplete, OOM, RestartRequired bool
 	Samples                                                                []analysis.Sample
 }
@@ -61,8 +61,8 @@ func ReviewCPU(in CPUInput) CPUReview {
 		r.Reason = "This review requires an observed running CPU limit. If this container has no limit, review its request manually."
 	case in.Baseline <= 0 || in.Min < 0 || in.Max < 0 || in.Applied <= floor || in.Allocated != in.Applied || in.Limit < in.Applied || in.Applied > 1<<53-1 || (in.Max != 0 && in.Max < in.Applied):
 		r.Reason = "Verify the template floor, running CPU limit and allocation. The range must fit the current reservation."
-	case in.TargetPercent < 1 || in.TargetPercent >= 100:
-		r.Reason = "Check the live CPU utilization target. It must leave headroom."
+	case in.TargetPercent < 1 || in.TargetPercent >= in.ScaleUpPercent || in.ScaleUpPercent > 100:
+		r.Reason = "Check the live CPU target and increase threshold. The target must leave headroom."
 	default:
 		r.Reason = r.pressure(in, floor)
 	}
@@ -75,12 +75,26 @@ func (r *CPUReview) pressure(in CPUInput, floor int64) string {
 	if in.StartedAt <= 0 || len(in.Samples) < 2 {
 		return missing
 	}
+	// A gap ends the observation window. Never bridge it with a peak or
+	// a recovery from an earlier segment.
+	start := 0
+	for j := 1; j < len(in.Samples); j++ {
+		if in.Samples[j].Timestamp <= in.Samples[j-1].Timestamp {
+			return missing
+		}
+		if in.Samples[j].Timestamp-in.Samples[j-1].Timestamp > 90*second {
+			start = j
+		}
+	}
+	in.Samples = in.Samples[start:]
+	r.Samples = len(in.Samples)
 	r.FirstAt = in.Samples[0].Timestamp
+	trigger := float64(floor) * float64(in.ScaleUpPercent) / 100
 	var high, low int64
 	sustained := false
 	var peak, episode, smallest float64
 	for _, s := range in.Samples {
-		if s.Timestamp <= in.StartedAt || s.Timestamp > in.At || s.Timestamp <= r.LastAt || s.Value < 0 || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value >= math.MaxInt64 {
+		if s.Timestamp <= in.StartedAt || s.Timestamp > in.At || s.Value < 0 || math.IsNaN(s.Value) || math.IsInf(s.Value, 0) || s.Value >= math.MaxInt64 {
 			return missing
 		}
 		if r.LastAt != 0 {
@@ -89,14 +103,14 @@ func (r *CPUReview) pressure(in CPUInput, floor int64) string {
 		r.LastAt = s.Timestamp
 		peak = max(peak, s.Value)
 		switch {
-		case s.Value >= float64(floor):
+		case s.Value >= trigger:
 			low = 0
 			if high == 0 {
 				high = s.Timestamp
 			}
 			episode = max(episode, s.Value)
 			sustained = sustained || s.Timestamp-high >= 45*second
-		case s.Value <= float64(floor)/2:
+		case s.Value <= trigger/2:
 			if low == 0 {
 				low = s.Timestamp
 			}
@@ -113,12 +127,12 @@ func (r *CPUReview) pressure(in CPUInput, floor int64) string {
 		default:
 			low = 0
 		}
-		if !sustained && s.Value < float64(floor) {
+		if !sustained && s.Value < trigger {
 			high, episode = 0, 0
 		}
 	}
 	r.PeakMilli = int64(math.Ceil(peak))
-	if r.LastAt-r.FirstAt < 900*second || r.MaxGapMS > 90*second || in.At-r.LastAt > 120*second {
+	if r.LastAt-r.FirstAt < 900*second || in.At-r.LastAt > 120*second {
 		return missing
 	}
 	if r.Episodes < 3 || smallest < peak*.8 {

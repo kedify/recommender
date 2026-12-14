@@ -10,7 +10,7 @@ import (
 )
 
 func cycles() CPUInput {
-	in := CPUInput{At: 1_800_000_000_000, Baseline: 20, Applied: 80, Allocated: 80, Limit: 150, TargetPercent: 50, Exclusive: true, ConfirmedIncrease: true, OOMHistoryComplete: true}
+	in := CPUInput{At: 1_800_000_000_000, Baseline: 20, Applied: 80, Allocated: 80, Limit: 150, TargetPercent: 50, ScaleUpPercent: 85, Exclusive: true, ConfirmedIncrease: true, OOMHistoryComplete: true}
 	in.StartedAt = in.At - 3600000
 	for i := range 19 {
 		in.Samples = append(in.Samples, analysis.Sample{Timestamp: in.At - int64(18-i)*60000, Value: []float64{1, 1, 39, 40, 2, 1}[i%6]})
@@ -74,6 +74,26 @@ func TestAppliedIncreaseAloneDoesNotEstablishPressure(t *testing.T) {
 	in.Samples = in.Samples[:1]
 	in.Samples[0].Value = 2
 	if r := ReviewCPU(in); r.Bounds != nil || r.Reason == "" {
+		t.Fatal(r)
+	}
+}
+
+func TestPressureUsesLiveTriggerAndLatestContinuousWindow(t *testing.T) {
+	in := cycles()
+	in.Applied, in.Allocated = 36, 36
+	for j := range in.Samples {
+		if in.Samples[j].Value > 10 {
+			in.Samples[j].Value = 18
+		}
+	}
+	first := in.Samples[0].Timestamp
+	in.Samples = append([]analysis.Sample{{Timestamp: first - 180000, Value: 100}}, in.Samples...)
+	r := ReviewCPU(in)
+	if r.Bounds == nil || r.FirstAt != first || r.PeakMilli != 18 || r.Samples != 19 || r.Episodes != 3 {
+		t.Fatal(r)
+	}
+	in.ScaleUpPercent = 95
+	if r := ReviewCPU(in); r.Bounds != nil || r.Episodes != 0 {
 		t.Fatal(r)
 	}
 }
