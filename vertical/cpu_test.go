@@ -88,6 +88,10 @@ func TestPressureUsesLiveTriggerAndLatestContinuousWindow(t *testing.T) {
 	}
 	first := in.Samples[0].Timestamp
 	in.Samples = append([]analysis.Sample{{Timestamp: first - 180000, Value: 100}}, in.Samples...)
+	if r := ReviewCPU(in); r.Bounds != nil {
+		t.Fatal("gap hid a peak above the cap", r)
+	}
+	in.Samples[0].Value = 1
 	r := ReviewCPU(in)
 	if r.Bounds == nil || r.FirstAt != first || r.PeakMilli != 18 || r.Samples != 19 || r.Episodes != 3 {
 		t.Fatal(r)

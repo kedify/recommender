@@ -86,6 +86,17 @@ func (r *CPUReview) pressure(in CPUInput, floor int64) string {
 			start = j
 		}
 	}
+	// A gap cannot erase evidence against lowering a cap. Older readings
+	// can veto the review, but cannot supply a missing peak or recovery.
+	expected := float64(in.Applied) * float64(in.TargetPercent) / 100
+	for _, s := range in.Samples[:start] {
+		if s.Timestamp <= in.StartedAt || s.Value < 0 || math.IsNaN(s.Value) {
+			return missing
+		}
+		if s.Value >= float64(in.Applied) || s.Value > expected*1.1 {
+			return "Earlier CPU demand exceeded the target range. Investigate it before narrowing the cap."
+		}
+	}
 	in.Samples = in.Samples[start:]
 	r.Samples = len(in.Samples)
 	r.FirstAt = in.Samples[0].Timestamp
@@ -138,7 +149,6 @@ func (r *CPUReview) pressure(in CPUInput, floor int64) string {
 	if r.Episodes < 3 || smallest < peak*.8 {
 		return "Look for three similar sustained peaks separated by recovery. Isolated bursts or sustained growth need investigation."
 	}
-	expected := float64(in.Applied) * float64(in.TargetPercent) / 100
 	if peak >= float64(in.Applied) || peak < expected*.9 || peak > expected*1.1 {
 		return "The sampled peak and the running request do not agree at the current utilization target. Check for missed bursts or insufficient headroom."
 	}
