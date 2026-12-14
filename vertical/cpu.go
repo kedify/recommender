@@ -13,6 +13,8 @@ import (
 
 // CPUInput concerns one regular container in one Pod lifetime. The caller verifies
 // controller and workload identity before supplying observations. CPU is in mCPU.
+// Limit must be an observed, positive running CPU limit. An unknown or
+// absent limit cannot establish a finite operating range for this review.
 // Samples are source observations in increasing order, never interpolated.
 type CPUInput struct {
 	At, StartedAt                                                          int64
@@ -55,6 +57,8 @@ func ReviewCPU(in CPUInput) CPUReview {
 		r.Reason = "Investigate the out-of-memory termination before tuning CPU scaling."
 	case !in.OOMHistoryComplete:
 		r.Reason = "Restore continuous out-of-memory monitoring for this observation window."
+	case in.Limit <= 0:
+		r.Reason = "This review requires an observed running CPU limit. If this container has no limit, review its request manually."
 	case in.Baseline <= 0 || in.Min < 0 || in.Max < 0 || in.Applied <= floor || in.Allocated != in.Applied || in.Limit < in.Applied || in.Applied > 1<<53-1 || (in.Max != 0 && in.Max < in.Applied):
 		r.Reason = "Verify the template floor, running CPU limit and allocation. The range must fit the current reservation."
 	case in.TargetPercent < 1 || in.TargetPercent >= 100:
