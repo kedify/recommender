@@ -31,6 +31,8 @@ type Cohort struct {
 	Input   string `json:"input"`
 }
 type Pod struct {
+	Receipt *Receipt `json:"receipt,omitempty"`
+
 	CompletedWork   *int64 `json:"completedWork,omitempty"`
 	UID             string `json:"uid"`
 	Created         int64  `json:"created"`
@@ -65,8 +67,9 @@ type Run struct {
 	Pods            []Pod  `json:"pods,omitempty"`
 }
 type Review struct {
-	OwnerGeneration int64 `json:"ownerGeneration,omitempty"`
-	OwnerObservedAt int64 `json:"ownerObservedAt,omitempty"`
+	Queue           *QueueReview `json:"queue,omitempty"`
+	OwnerGeneration int64        `json:"ownerGeneration,omitempty"`
+	OwnerObservedAt int64        `json:"ownerObservedAt,omitempty"`
 	Target
 	Cohort
 	WindowStart     int64 `json:"windowStart"`
@@ -93,7 +96,8 @@ type Review struct {
 }
 
 type Owner struct {
-	Generation int64
+	WaitGoalMS, PollingSeconds int64
+	Generation                 int64
 	Target
 	Cohort
 	Request       int64
@@ -210,8 +214,12 @@ func Evaluate(owner Owner, runs []Run, start, at int64) Review {
 	}
 	r.Runs = inspectableRuns(inWindow, owner.Cohort, witnesses)
 	r.Omitted = len(inWindow) - len(r.Runs)
+	unconfirmed := owner.UID == "" || owner.Container == "" || owner.Release == "" || owner.ObservedAt <= 0 || owner.ObservedAt < at-FreshnessMS || owner.ObservedAt > at || owner.CompleteSince <= 0
+	if owner.Kind == "ScaledJob" && owner.WaitGoalMS > 0 {
+		r.Queue = reviewQueue(owner, r, unconfirmed || conflictingIdentity)
+	}
 	switch {
-	case owner.UID == "" || owner.Container == "" || owner.Release == "" || owner.ObservedAt <= 0 || owner.ObservedAt < at-FreshnessMS || owner.ObservedAt > at || owner.CompleteSince <= 0:
+	case unconfirmed:
 		r.Reason = "Hold until the current owner, template and collection history are confirmed."
 	case inputMismatch != "" || workMismatch != "":
 		r.Reason = "Hold because different inputs or completed work were observed at this template."
