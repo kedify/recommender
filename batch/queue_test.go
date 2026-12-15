@@ -73,6 +73,9 @@ func TestIsolatedWait(t *testing.T) {
 			} else if q.ProposedSeconds != 0 {
 				t.Fatalf("unexpected trial %+v", q)
 			}
+			if q.Items != 0 && q.Items != len(runs) || q.Items == 0 && (q.Misses != 0 || q.Drained != 0 || q.MaxWaitMS != 0 || q.MaxJobToClaimMS != 0) {
+				t.Fatalf("partial totals after incomplete assessment: %+v", q)
+			}
 			if tc.name == "busy" && got.ProposedRequest == 0 {
 				t.Fatal("queue hold suppressed memory review")
 			}

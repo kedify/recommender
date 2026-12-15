@@ -51,6 +51,8 @@ func (q *QueueReview) assess(o Owner, r Review) string {
 	// leave a queue behind it. Neither Job nor Pod counts measure arrivals.
 	var nextArrival, service int64
 	var overlap, unexplained, lateClaim bool
+	// Publish totals only once every comparable run has been checked.
+	counts := *q
 	for _, run := range r.Runs {
 		if run.Active || run.Outcome == "incomplete" {
 			return "Wait for active Jobs to finish. Check pending Pods separately. Even an empty queue can have work in progress."
@@ -80,21 +82,22 @@ func (q *QueueReview) assess(o Owner, r Review) string {
 		}
 		nextArrival = e.Enqueued
 		wait := e.Claimed - e.Enqueued
-		if wait > q.WaitGoalMS {
-			q.Misses++
+		if wait > counts.WaitGoalMS {
+			counts.Misses++
 			lateClaim = lateClaim || run.Created-e.Enqueued <= e.Claimed-run.Created
 		}
 		if e.Remaining == 0 {
-			q.Drained++
+			counts.Drained++
 		}
-		if run.Created-e.Enqueued > q.PollingSeconds*1000 {
+		if run.Created-e.Enqueued > counts.PollingSeconds*1000 {
 			unexplained = true
 		}
-		q.Items++
-		q.MaxWaitMS = max(q.MaxWaitMS, wait)
-		q.MaxJobToClaimMS = max(q.MaxJobToClaimMS, e.Claimed-run.Created)
+		counts.Items++
+		counts.MaxWaitMS = max(counts.MaxWaitMS, wait)
+		counts.MaxJobToClaimMS = max(counts.MaxJobToClaimMS, e.Claimed-run.Created)
 		service += e.Completed - e.Claimed
 	}
+	*q = counts
 	if q.Items >= MinRuns {
 		q.ItemsPerWorkerSecond = float64(q.Items) * 1000 / float64(service)
 	}
