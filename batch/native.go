@@ -143,7 +143,11 @@ func (r record) run(k recordKey, start, at int64) (Run, bool) {
 		if v, ok := p["completed_work"]; ok {
 			work = &v
 		}
-		run.Pods = append(run.Pods, Pod{CompletedWork: work, UID: uid, Created: p["pod_created_ms"], Scheduled: p["scheduled_ms"], Started: p["started_ms"], Finished: p["finished_ms"], Restarts: int(p["restarts"]), OOM: p["oom"] == 1, Succeeded: p["pod_succeeded"] == 1, Running: p["pod_running"] == 1, Bound: p["pod_scheduled"] == 1, MatchesTemplate: !snapshot.conflict && p["pod_matches_template"] == 1 && p.has("oom", "restarts"), Request: p["pod_request_bytes"], ObservedMemory: peak})
+		var receipt *Receipt
+		if k.Kind == "ScaledJob" && !snapshot.conflict && p.has("queue_generation", "queue_enqueued_ms", "queue_claimed_ms", "queue_remaining", "queue_completed_ms") {
+			receipt = &Receipt{Generation: p["queue_generation"], Enqueued: p["queue_enqueued_ms"], Claimed: p["queue_claimed_ms"], Remaining: p["queue_remaining"], Completed: p["queue_completed_ms"]}
+		}
+		run.Pods = append(run.Pods, Pod{Receipt: receipt, CompletedWork: work, UID: uid, Created: p["pod_created_ms"], Scheduled: p["scheduled_ms"], Started: p["started_ms"], Finished: p["finished_ms"], Restarts: int(p["restarts"]), OOM: p["oom"] == 1, Succeeded: p["pod_succeeded"] == 1, Running: p["pod_running"] == 1, Bound: p["pod_scheduled"] == 1, MatchesTemplate: !snapshot.conflict && p["pod_matches_template"] == 1 && p.has("oom", "restarts"), Request: p["pod_request_bytes"], ObservedMemory: peak})
 	}
 	slices.SortFunc(run.Pods, func(a, b Pod) int { return cmp.Compare(a.UID, b.UID) })
 	// Streaming adapters normally bound the input at evaluation time. If a
@@ -179,7 +183,7 @@ func (n *Native) Reviews(start, at int64) []Review {
 		if r.job.at > at || r.job.at < start {
 			continue
 		}
-		owner := Owner{Target: k.Target, Cohort: k.Cohort, Request: r.job.values["current_request_bytes"], ObservedAt: r.job.at, CompleteSince: r.job.values["complete_since_ms"], Generation: r.job.values["owner_generation"]}
+		owner := Owner{WaitGoalMS: r.job.values["queue_wait_goal_ms"], PollingSeconds: r.job.values["queue_poll_seconds"], Target: k.Target, Cohort: k.Cohort, Request: r.job.values["current_request_bytes"], ObservedAt: r.job.at, CompleteSince: r.job.values["complete_since_ms"], Generation: r.job.values["owner_generation"]}
 		if r.job.conflict {
 			owner.CompleteSince = 0
 		}
