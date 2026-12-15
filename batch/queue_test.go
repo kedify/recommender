@@ -37,7 +37,7 @@ func TestIsolatedWait(t *testing.T) {
 		{"different generation", func(o *Owner, _ []Run) { o.Generation++ }, "same queue"},
 		{"late sample", func(_ *Owner, r []Run) { r[1].Pods[0].Receipt.Completed += 2000 }, "clock"},
 		{"budget", func(o *Owner, _ []Run) { o.WaitGoalMS = 8200 }, "three times"},
-		{"late coverage", func(o *Owner, _ []Run) { o.CompleteSince = 9000 }, "coverage"},
+		{"late coverage", func(o *Owner, _ []Run) { o.CompleteSince = 9000 }, "predates"},
 		{"input", func(_ *Owner, r []Run) { r[1].Input = "heavy" }, "different inputs"},
 		{"work", func(_ *Owner, r []Run) { r[0].Pods[0].CompletedWork = nil }, "one completed item"},
 		{"retry", func(_ *Owner, r []Run) { r[1].FailedPods = 1 }, "retried"},
@@ -69,6 +69,11 @@ func TestIsolatedWait(t *testing.T) {
 			if tc.change == nil {
 				if q.ProposedSeconds != 5 || q.Misses != 3 || q.Drained != 3 || q.MaxWaitMS != 16300 || q.ItemsPerWorkerSecond != 3000.0/8100 || got.ProposedRequest != 0 {
 					t.Fatalf("queue %+v, memory %d", q, got.ProposedRequest)
+				}
+				// The oldest Job starts at 20s and ends at 26s.
+				partial := Evaluate(o, runs, 21000, 100000).Queue
+				if partial == nil || partial.Items != 0 || partial.ProposedSeconds != 0 || !strings.Contains(partial.Reason, "predates") {
+					t.Fatalf("window crosses a run: %+v", partial)
 				}
 			} else if q.ProposedSeconds != 0 {
 				t.Fatalf("unexpected trial %+v", q)

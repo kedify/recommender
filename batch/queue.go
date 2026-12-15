@@ -71,11 +71,14 @@ func (q *QueueReview) assess(o Owner, r Review) string {
 		if e == nil || e.Generation != o.Generation || e.Remaining < 0 {
 			return "Collect a complete worker receipt from the same queue and ScaledJob generation for every comparable run."
 		}
+		if min(e.Enqueued, run.Created) < max(o.CompleteSince, r.WindowStart) {
+			return "An item or Job predates the available history. Compare a window that covers each run from enqueue to completion."
+		}
 		// Job and Pod timestamps have whole-second resolution. Enqueue can
 		// appear just after creation, and completion just after reported exit.
-		if e.Enqueued < max(o.CompleteSince, r.WindowStart) || e.Enqueued >= run.Created+1000 || e.Claimed < e.Enqueued || e.Claimed < p.Started || e.Completed <= e.Claimed || e.Completed >= p.Finished+1000 || e.Completed > r.EvaluatedAt ||
-			run.Created < max(o.CompleteSince, r.WindowStart) || p.Created < run.Created || p.Scheduled < p.Created || p.Started < p.Scheduled || p.Finished < p.Started || run.End < p.Finished || run.End > o.ObservedAt || e.Completed > o.ObservedAt {
-			return "Check collection coverage and clock alignment from enqueue through scheduling, claim and completion."
+		if e.Enqueued >= run.Created+1000 || e.Claimed < e.Enqueued || e.Claimed < p.Started || e.Completed <= e.Claimed || e.Completed >= p.Finished+1000 || e.Completed > r.EvaluatedAt ||
+			p.Created < run.Created || p.Scheduled < p.Created || p.Started < p.Scheduled || p.Finished < p.Started || run.End < p.Finished || run.End > o.ObservedAt || e.Completed > o.ObservedAt {
+			return "Check clock alignment from enqueue through scheduling, claim and completion."
 		}
 		if nextArrival != 0 && run.End+1000 > nextArrival {
 			overlap = true
