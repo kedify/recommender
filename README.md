@@ -472,11 +472,11 @@ assigns `cpu-throttled`. Evidence reports throttled seconds per observed second
 and throttled-period percentage only over matching denominator intervals.
 Seconds per second may exceed one; this does not estimate application latency.
 
-Development, CI, and consumers of this module require Go 1.27.4 or later,
+Development, CI, and consumers of this module require Go 1.27.5 or later,
 as specified in `go.mod`.
 
-Run `GOTOOLCHAIN=go1.27.4 go test ./...` and
-`GOTOOLCHAIN=go1.27.4 make lint` to validate changes. The lint version in the
+Run `GOTOOLCHAIN=go1.27.5 go test ./...` and
+`GOTOOLCHAIN=go1.27.5 make lint` to validate changes. The lint version in the
 Makefile follows the CI pin.
 
 ### ScaledObject recommendations
