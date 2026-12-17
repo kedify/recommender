@@ -172,7 +172,7 @@ func Evaluate(in Input, at time.Time) Result {
 		r.Next = "Verify the live owner and target UID."
 		return r
 	}
-	if !c.Mapped || c.ControllerKind != "HorizontalPodAutoscaler" || c.ControllerAPIVersion != "autoscaling/v2" || c.Version != "v2.21.0-3" {
+	if !c.Mapped || c.ControllerKind != "HorizontalPodAutoscaler" || c.ControllerAPIVersion != "autoscaling/v2" || !supportedKEDA(c.Version) {
 		r.Reason = "Controller defaults need verification"
 		r.Next = "Check the installed controller and its generated settings."
 		return r

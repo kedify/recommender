@@ -62,7 +62,7 @@ func controllerFindings(in Input, at time.Time) []Result {
 	if last.ControllerIssue != "" {
 		return hold(last.ControllerIssue, "Inspect the ScaledObject conditions, generated controller and workload before tuning.")
 	}
-	if c.OperatorUID == "" || c.ControllerUID == "" || c.OwnerUID == "" || c.Generation < 1 || c.TargetUID == "" || c.Release == "" || c.ControllerKind != "HorizontalPodAutoscaler" || c.Version != "v2.21.0-3" || !last.controllerMeasured() {
+	if c.ControllerUID == "" || c.OwnerUID == "" || c.Generation < 1 || c.TargetUID == "" || c.Release == "" || c.ControllerKind != "HorizontalPodAutoscaler" || !c.HasVerifiedOperator() || !last.controllerMeasured() {
 		return hold("Controller evidence is incomplete", "Verify ownership, the installed controller, workload revision and readiness.")
 	}
 	var out []Result

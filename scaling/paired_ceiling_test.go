@@ -376,7 +376,7 @@ func observeCappedPair(t *testing.T, so object, h controller, budget bool) Snaps
 		}
 		return json.Unmarshal([]byte(`{"metadata":{"uid":"target","generation":1,"resourceVersion":"123","annotations":{"deployment.kubernetes.io/revision":"1"}},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"worker"}},"template":{"spec":{"containers":[{"name":"worker","resources":{"requests":{"cpu":"100m"}}}]}}},"status":{"observedGeneration":1,"replicas":2,"updatedReplicas":2,"readyReplicas":2}}`), out)
 	}
-	issue := observe(t.Context(), read, &snap, so, []object{so}, []controller{h}, nil, func() time.Time { return now })
+	issue := observe(t.Context(), read, &snap, so, []object{so}, []controller{h}, nil, "v2.21.0-3", func() time.Time { return now })
 	if issue != "" || reads != 1 || snap.Config.CeilingMetric != nil || len(snap.Sample.DriverReadings) != 2 {
 		t.Fatal(issue, reads, snap)
 	}

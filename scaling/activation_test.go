@@ -39,6 +39,11 @@ func TestMeasuredQueue(t *testing.T) {
 	if r.Proposed == nil || *r.Proposed != 0 || r.Episodes != 2 || r.WaitLowerBoundSeconds != 46 || r.WakeUpperBoundSeconds != 12 || r.Field != ActivationField {
 		t.Fatalf("unexpected decision: %+v", r)
 	}
+	chart := observedQueue()
+	chart.Config.Version = "v2.21.2-0"
+	if result := decision(chart); result.Proposed == nil || *result.Proposed != 0 || result.Episodes != r.Episodes {
+		t.Fatalf("unexpected chart decision: %+v", result)
+	}
 	tests := map[string]func(*Input){
 		"standalone":           func(in *Input) { in.Config.OwnerUID = "" },
 		"unconfirmed operator": func(in *Input) { in.Config.OperatorUID = "" },

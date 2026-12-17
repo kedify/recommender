@@ -17,12 +17,20 @@ func TestReplicaBoundNeedsExplicitLimit(t *testing.T) {
 		min, ready  int
 		want        string
 	}{
+		{"chart", "TooManyReplicas", 2, 6, ReplicaCeiling},
+		{"unknown build", "TooManyReplicas", 2, 6, ControllerHealth},
 		{"floor", "TooFewReplicas", 2, 2, ReplicaFloor}, {"idle floor", "TooFewReplicas", 2, 2, ""}, {"brief activity", "TooFewReplicas", 2, 2, ""}, {"cap", "TooManyReplicas", 2, 6, ReplicaCeiling}, {"stabilized ceiling", "TooManyReplicas", 2, 6, ""},
 		{"default HPA one", "TooFewReplicas", 0, 1, ""}, {"at cap alone", "", 2, 6, ""}, {"pinned", "TooManyReplicas", 6, 6, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := genericInput()
 			in.Config.Min = tc.min
+			if tc.name == "chart" {
+				in.Config.Version = "v2.21.2-0"
+			}
+			if tc.name == "unknown build" {
+				in.Config.Version = "v2.21.2-1"
+			}
 			for i := 100; i <= 400; i += 30 {
 				s := controllerSample(int64(i), true, int64(i), tc.ready, tc.ready)
 				if tc.name == "idle floor" || tc.name == "brief activity" && i < 400 {
@@ -39,7 +47,7 @@ func TestReplicaBoundNeedsExplicitLimit(t *testing.T) {
 				}
 				return
 			}
-			if len(fs) != 1 || fs[0].Setting != tc.want || fs[0].Proposed != nil || fs[0].Original == nil {
+			if len(fs) != 1 || fs[0].Setting != tc.want || fs[0].Proposed != nil || tc.want != ControllerHealth && fs[0].Original == nil {
 				t.Fatal(fs)
 			}
 		})

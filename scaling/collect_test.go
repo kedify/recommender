@@ -14,6 +14,10 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 	const owner = "worker"
 	now := time.Unix(1700000000, 0).UTC()
 	for _, tc := range []struct{ name, want string }{
+		{"chart", ""}, {"chart with digest", ""},
+		{"old HPA", "Verify the installed KEDA version"}, {"old operator", "Verify the installed KEDA version"},
+		{"unknown build", "Verify the installed KEDA version"}, {"other registry", "Verify the installed KEDA version"},
+		{"operator rollout", "Verify the installed KEDA version"}, {"chart HTTP", "Verify the HTTP add-on version"},
 		{"healthy", ""}, {"list mode", ""}, {"previous list", "Generated settings differ from the owner"}, {"denied", "Raw trigger read is denied"}, {"stale", "Raw trigger reading is stale or invalid"},
 		{"scaler error", "Trigger reports scaler errors"}, {"fallback", "Controller is unhealthy, paused or in fallback"},
 		{"standalone", "Missing or competing autoscaler owner"}, {"second writer", "Missing or competing autoscaler owner"}, {"another owner", "Multiple ScaledObjects target this workload"},
@@ -47,6 +51,32 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 			var h controller
 			h.Metadata = meta{Name: so.Status.HpaName, UID: "hpa", OwnerReferences: []ownerRef{{APIVersion: "keda.sh/v1alpha1", Kind: "ScaledObject", Name: owner, UID: "so", Controller: true}}, Labels: map[string]string{"app.kubernetes.io/managed-by": "keda-operator", "app.kubernetes.io/version": "v2.21.0-3"}}
 			h.Spec.ScaleTargetRef = ref{APIVersion: "apps/v1", Kind: "Deployment", Name: owner}
+			image := "ghcr.io/kedify/keda-operator:v2.21.0-3"
+			ready := "1"
+			switch tc.name {
+			case "chart", "chart with digest", "operator rollout", "chart HTTP":
+				image = "ghcr.io/kedify/keda-operator:v2.21.2-0"
+				h.Metadata.Labels["app.kubernetes.io/version"] = "v2.21.2-0"
+				if tc.name == "chart with digest" {
+					image += "@sha256:" + strings.Repeat("a", 64)
+				}
+				if tc.name == "operator rollout" {
+					ready = "0"
+				}
+				if tc.name == "chart HTTP" {
+					so.Spec.Triggers[0].Type = "kedify-http"
+				}
+			case "old HPA":
+				image = "ghcr.io/kedify/keda-operator:v2.21.2-0"
+			case "old operator":
+				h.Metadata.Labels["app.kubernetes.io/version"] = "v2.21.2-0"
+			case "unknown build":
+				image = "ghcr.io/kedify/keda-operator:v2.21.2-1"
+				h.Metadata.Labels["app.kubernetes.io/version"] = "v2.21.2-1"
+			case "other registry":
+				image = "example.invalid/keda-operator:v2.21.2-0"
+				h.Metadata.Labels["app.kubernetes.io/version"] = "v2.21.2-0"
+			}
 			h.Spec.MinReplicas = pointer(1)
 			h.Spec.MaxReplicas = pointer(100)
 			if err := json.Unmarshal([]byte(`[{"type":"External","external":{"metric":{"name":"s0-redis-items","selector":{"matchLabels":{"scaledobject.keda.sh/name":"worker"}}},"target":{"type":"AverageValue","averageValue":"2"}}}]`), &h.Spec.Metrics); err != nil {
@@ -100,7 +130,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 				case p == kpaAPI:
 					return ErrForbidden
 				case strings.HasSuffix(p, "deployments/keda-operator"):
-					return json.Unmarshal([]byte(`{"metadata":{"uid":"operator","generation":1},"spec":{"template":{"spec":{"containers":[{"name":"keda-operator","image":"ghcr.io/kedify/keda-operator:v2.21.0-3"}]}}},"status":{"observedGeneration":1,"replicas":1,"readyReplicas":1,"updatedReplicas":1}}`), out)
+					return json.Unmarshal([]byte(`{"metadata":{"uid":"operator","generation":1},"spec":{"template":{"spec":{"containers":[{"name":"keda-operator","image":"`+image+`"}]}}},"status":{"observedGeneration":1,"replicas":1,"readyReplicas":`+ready+`,"updatedReplicas":1}}`), out)
 				case strings.HasSuffix(p, "deployments/worker"):
 					if tc.name == "target deleted" {
 						return ErrNotFound
@@ -156,6 +186,9 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 			snaps, err := Collect(t.Context(), read, ns, name, "keda", func() time.Time { return now })
 			if err != nil || len(snaps) != 1 || snaps[0].Sample.Issue != tc.want {
 				t.Fatalf("got %+v, %v", snaps, err)
+			}
+			if strings.HasPrefix(tc.want, "Verify the installed") && (snaps[0].Config.OperatorUID != "" || snaps[0].Config.TargetUID != "") {
+				t.Fatal("unverified operator identity leaked into evidence")
 			}
 			if tc.want == triggerErrorIssue {
 				s := snaps[0]
