@@ -16,6 +16,13 @@ const (
 
 var ControllerSettings = [...]string{ControllerHealth, ReplicaCeiling, ReplicaFloor, Readiness, Cooldown, ScalingDriver}
 
+// HasHPAIdentity requires the owner, matched KEDA operator, generated HPA and target release.
+func (c Config) HasHPAIdentity() bool {
+	return c.OwnerUID != "" && c.Generation > 0 && c.OperatorUID != "" && c.Version != "" &&
+		c.ControllerKind == "HorizontalPodAutoscaler" && c.ControllerUID != "" &&
+		c.TargetUID != "" && c.Release != ""
+}
+
 func Findings(in Input, at time.Time) []Result {
 	var out []Result
 	if in.Config.ControllerEvidence {
@@ -62,7 +69,7 @@ func controllerFindings(in Input, at time.Time) []Result {
 	if last.ControllerIssue != "" {
 		return hold(last.ControllerIssue, "Inspect the ScaledObject conditions, generated controller and workload before tuning.")
 	}
-	if c.OperatorUID == "" || c.ControllerUID == "" || c.OwnerUID == "" || c.Generation < 1 || c.TargetUID == "" || c.Release == "" || c.ControllerKind != "HorizontalPodAutoscaler" || c.Version != "v2.21.0-3" || !last.controllerMeasured() {
+	if !c.HasHPAIdentity() || !last.controllerMeasured() {
 		return hold("Controller evidence is incomplete", "Verify ownership, the installed controller, workload revision and readiness.")
 	}
 	var out []Result

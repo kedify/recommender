@@ -167,12 +167,12 @@ func Evaluate(in Input, at time.Time) Result {
 		r.Reason = "Queue observations are stale"
 		return r
 	}
-	if c.Namespace == "" || c.Owner == "" || c.Target == "" || c.Controller == "" || c.OperatorUID == "" || c.ReplicaSetUID == "" || c.OwnerUID == "" || c.TargetUID == "" || c.Generation < 1 || c.Release == "" || c.ControllerUID == "" || c.Metric == "" {
+	if c.Namespace == "" || c.Owner == "" || c.Target == "" || c.Controller == "" || c.ReplicaSetUID == "" || !c.HasHPAIdentity() || c.Metric == "" {
 		r.Reason = "Controller or release identity is incomplete"
 		r.Next = "Verify the live owner and target UID."
 		return r
 	}
-	if !c.Mapped || c.ControllerKind != "HorizontalPodAutoscaler" || c.ControllerAPIVersion != "autoscaling/v2" || c.Version != "v2.21.0-3" {
+	if !c.Mapped || c.ControllerAPIVersion != "autoscaling/v2" {
 		r.Reason = "Controller defaults need verification"
 		r.Next = "Check the installed controller and its generated settings."
 		return r

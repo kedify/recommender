@@ -350,6 +350,7 @@ func TestPairCollectionRequiresVerifiedDenominators(t *testing.T) {
 
 func observeCappedPair(t *testing.T, so object, h controller, budget bool) Snapshot {
 	t.Helper()
+	const version = "v2.21.2-0"
 	if budget {
 		so.Metadata.Annotations = map[string]string{"insights.kedify.io/max-safe-replicas": "4"}
 	}
@@ -360,7 +361,7 @@ func observeCappedPair(t *testing.T, so object, h controller, budget bool) Snaps
 	so.Spec.MaxReplicaCount = pointer(2)
 	so.Status.HpaName = "keda-hpa-worker"
 	so.Status.Conditions = []condition{{Type: "Ready", Status: "True"}, {Type: "Active", Status: "True"}, {Type: "Paused", Status: "False"}, {Type: "Fallback", Status: "False"}}
-	h.Metadata = meta{Name: so.Status.HpaName, UID: "hpa", OwnerReferences: []ownerRef{{APIVersion: "keda.sh/v1alpha1", Kind: "ScaledObject", Name: "worker", UID: "owner", Controller: true}}, Labels: map[string]string{"app.kubernetes.io/managed-by": "keda-operator", "app.kubernetes.io/version": "v2.21.0-3"}}
+	h.Metadata = meta{Name: so.Status.HpaName, UID: "hpa", OwnerReferences: []ownerRef{{APIVersion: "keda.sh/v1alpha1", Kind: "ScaledObject", Name: "worker", UID: "owner", Controller: true}}, Labels: map[string]string{"app.kubernetes.io/managed-by": "keda-operator", "app.kubernetes.io/version": version}}
 	h.Spec.ScaleTargetRef = ref{APIVersion: "apps/v1", Kind: "Deployment", Name: "worker"}
 	h.Spec.MaxReplicas = pointer(2)
 	h.Status.Conditions = append(h.Status.Conditions, condition{Type: "ScalingLimited", Status: "True", Reason: "TooManyReplicas"})
@@ -376,7 +377,7 @@ func observeCappedPair(t *testing.T, so object, h controller, budget bool) Snaps
 		}
 		return json.Unmarshal([]byte(`{"metadata":{"uid":"target","generation":1,"resourceVersion":"123","annotations":{"deployment.kubernetes.io/revision":"1"}},"spec":{"replicas":2,"selector":{"matchLabels":{"app":"worker"}},"template":{"spec":{"containers":[{"name":"worker","resources":{"requests":{"cpu":"100m"}}}]}}},"status":{"observedGeneration":1,"replicas":2,"updatedReplicas":2,"readyReplicas":2}}`), out)
 	}
-	issue := observe(t.Context(), read, &snap, so, []object{so}, []controller{h}, nil, func() time.Time { return now })
+	issue := observe(t.Context(), read, &snap, so, []object{so}, []controller{h}, nil, version, func() time.Time { return now })
 	if issue != "" || reads != 1 || snap.Config.CeilingMetric != nil || len(snap.Sample.DriverReadings) != 2 {
 		t.Fatal(issue, reads, snap)
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/version"
 	"maps"
 	"math"
 	"net/url"
@@ -273,7 +274,7 @@ func CollectOwners(ctx context.Context, read Reader, ns string, names []string, 
 		}
 	}
 	complete := he == nil && hpas.complete() && (ke == nil && kpas.complete() || errors.Is(ke, ErrNotFound))
-	opUID := ""
+	opUID, opVersion := "", ""
 	if len(sos.Items) > 0 && dnsName.MatchString(operatorNamespace) {
 		var op struct {
 			Metadata meta
@@ -291,8 +292,14 @@ func CollectOwners(ctx context.Context, read Reader, ns string, names []string, 
 		}
 		if read(ctx, path(appsAPI, operatorNamespace, "deployments/keda-operator"), &op) == nil && op.Metadata.DeletionTimestamp == nil && op.Metadata.Generation == op.Status.ObservedGeneration && op.Status.Replicas > 0 && op.Status.ReadyReplicas == op.Status.Replicas && op.Status.UpdatedReplicas == op.Status.Replicas {
 			for _, container := range op.Spec.Template.Spec.Containers {
-				if container.Name == "keda-operator" && strings.Split(container.Image, "@")[0] == "ghcr.io/kedify/keda-operator:v2.21.0-3" {
-					opUID = op.Metadata.UID
+				image, _, _ := strings.Cut(container.Image, "@")
+				tag, ok := strings.CutPrefix(image, "ghcr.io/kedify/keda-operator:")
+				if container.Name != "keda-operator" || !ok {
+					continue
+				}
+				// A moving tag such as "main" cannot identify a release.
+				if _, err := version.ParseSemantic(tag); err == nil {
+					opUID, opVersion = op.Metadata.UID, tag
 				}
 			}
 		}
@@ -316,7 +323,7 @@ func CollectOwners(ctx context.Context, read Reader, ns string, names []string, 
 		if !complete {
 			snap.Sample.ControllerIssue = "Controller inventory is incomplete"
 		} else {
-			snap.Sample.ControllerIssue = observe(ctx, read, &snap, so, sos.Items, hpas.Items, kpas.Items, now)
+			snap.Sample.ControllerIssue = observe(ctx, read, &snap, so, sos.Items, hpas.Items, kpas.Items, opVersion, now)
 		}
 		if snap.Sample.ControllerIssue != "" {
 			snap.Sample.DriverSelection, snap.Sample.DriverReadings = 0, nil
@@ -331,7 +338,7 @@ func CollectOwners(ctx context.Context, read Reader, ns string, names []string, 
 	return out, nil
 }
 
-func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []object, hpas, kpas []controller, now func() time.Time) string {
+func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []object, hpas, kpas []controller, opVersion string, now func() time.Time) string {
 	c := &s.Config
 	if so.Metadata.Namespace != c.Namespace || !dnsName.MatchString(c.Target) || so.Metadata.DeletionTimestamp != nil || c.OwnerUID == "" || !targets(so.Spec.ScaleTargetRef, c.Target, true) {
 		return "Target is deleted or unsupported"
@@ -363,7 +370,12 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	}
 	c.Controller = selected.Metadata.Name
 	c.ControllerUID = selected.Metadata.UID
-	c.Version = selected.Metadata.Labels["app.kubernetes.io/version"]
+	const versionLabel = "app.kubernetes.io/version"
+	c.Version = selected.Metadata.Labels[versionLabel]
+	// The HPA can lag a rollout or inherit the ScaledObject's own version label.
+	if c.Version != opVersion || c.Version == so.Metadata.Labels[versionLabel] {
+		c.OperatorUID = ""
+	}
 	c.ControllerGeneration = selected.Metadata.Generation
 	c.ControllerMin, c.ControllerMax = selected.Spec.MinReplicas, selected.Spec.MaxReplicas
 	c.ControllerAPIVersion = "autoscaling/v2"
@@ -394,7 +406,7 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	if so.Metadata.Labels["kedify.io/shard"] != "" || so.Metadata.Labels["kedify.io/shard-pool"] != "" {
 		return "Verify the assigned operator shard"
 	}
-	if c.OperatorUID == "" || c.Version != "v2.21.0-3" {
+	if c.OperatorUID == "" {
 		return "Verify the installed KEDA version"
 	}
 	if observed := selected.Status.ObservedGeneration; observed != nil && *observed != selected.Metadata.Generation {

@@ -16,7 +16,7 @@ func isKafkaScaler(kind string) bool {
 	return kind == "kafka" || kind == "kedify-kafka"
 }
 
-// The HTTP gRPC bridge can combine rate and concurrency on v2.21.0-3.
+// The HTTP gRPC bridge can combine rate and concurrency.
 // The normal HPA snapshot cannot distinguish that path from a mode-specific reading.
 func needsMeasuredPeer(kind string) bool {
 	return kind == "kedify-predictive" || isHTTPScaler(kind)
@@ -43,7 +43,7 @@ func partitionCapacityKnown(t trigger) bool {
 
 var kedaMetricReplacer = strings.NewReplacer("/", "-", ".", "-", ":", "-", "%", "-", "(", "-", ")", "-")
 
-// Match literal settings against the effective generated metric in KEDA v2.21.0-3.
+// Match literal settings against the effective generated metric.
 // Names and source-specific metadata remain local to the observation.
 func matchesExternalSettings(so object, index int, t trigger, name string, target int64) bool {
 	if target <= 0 {
