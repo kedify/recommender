@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/version"
 	"maps"
 	"math"
 	"net/url"
@@ -293,7 +294,11 @@ func CollectOwners(ctx context.Context, read Reader, ns string, names []string, 
 			for _, container := range op.Spec.Template.Spec.Containers {
 				image, _, _ := strings.Cut(container.Image, "@")
 				tag, ok := strings.CutPrefix(image, "ghcr.io/kedify/keda-operator:")
-				if container.Name == "keda-operator" && ok && supportedKEDA(tag) {
+				if container.Name != "keda-operator" || !ok {
+					continue
+				}
+				// A moving tag such as "main" cannot identify a release.
+				if _, err := version.ParseSemantic(tag); err == nil {
 					opUID, opVersion = op.Metadata.UID, tag
 				}
 			}
@@ -333,18 +338,6 @@ func CollectOwners(ctx context.Context, read Reader, ns string, names []string, 
 	return out, nil
 }
 
-func supportedKEDA(version string) bool {
-	return version == "v2.21.0-3" || version == "v2.21.2-0"
-}
-
-// HasVerifiedOperator excludes mixed-version evidence from older collectors.
-// They copied the HPA label and operator UID even when an unsupported version
-// stopped collection before the workload and release were verified.
-func (c Config) HasVerifiedOperator() bool {
-	return c.OperatorUID != "" && supportedKEDA(c.Version) &&
-		(c.Version == "v2.21.0-3" || c.TargetUID != "" && c.Release != "")
-}
-
 func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []object, hpas, kpas []controller, opVersion string, now func() time.Time) string {
 	c := &s.Config
 	if so.Metadata.Namespace != c.Namespace || !dnsName.MatchString(c.Target) || so.Metadata.DeletionTimestamp != nil || c.OwnerUID == "" || !targets(so.Spec.ScaleTargetRef, c.Target, true) {
@@ -377,9 +370,10 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	}
 	c.Controller = selected.Metadata.Name
 	c.ControllerUID = selected.Metadata.UID
-	c.Version = selected.Metadata.Labels["app.kubernetes.io/version"]
-	if c.Version != opVersion {
-		// A rolling upgrade can leave the generated HPA on the previous build.
+	const versionLabel = "app.kubernetes.io/version"
+	c.Version = selected.Metadata.Labels[versionLabel]
+	// The HPA can lag a rollout or inherit the ScaledObject's own version label.
+	if c.Version != opVersion || c.Version == so.Metadata.Labels[versionLabel] {
 		c.OperatorUID = ""
 	}
 	c.ControllerGeneration = selected.Metadata.Generation
@@ -414,13 +408,6 @@ func observe(ctx context.Context, read Reader, s *Snapshot, so object, all []obj
 	}
 	if c.OperatorUID == "" {
 		return "Verify the installed KEDA version"
-	}
-	if c.Version == "v2.21.2-0" {
-		for _, trigger := range so.Spec.Triggers {
-			if isHTTPScaler(trigger.Type) {
-				return "Verify the HTTP add-on version"
-			}
-		}
 	}
 	if observed := selected.Status.ObservedGeneration; observed != nil && *observed != selected.Metadata.Generation {
 		return "Controller generation is stale"

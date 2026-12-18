@@ -12,12 +12,14 @@ import (
 func TestCollectorOwnershipAndFaults(t *testing.T) {
 	const ns = "insights-step2"
 	const owner = "worker"
+	const version = "v2.27.4-8"
 	now := time.Unix(1700000000, 0).UTC()
 	for _, tc := range []struct{ name, want string }{
-		{"chart", ""}, {"chart with digest", ""},
-		{"old HPA", "Verify the installed KEDA version"}, {"old operator", "Verify the installed KEDA version"},
-		{"unknown build", "Verify the installed KEDA version"}, {"other registry", "Verify the installed KEDA version"},
-		{"operator rollout", "Verify the installed KEDA version"}, {"chart HTTP", "Verify the HTTP add-on version"},
+		{"tag with digest", ""}, {"mixed builds", "Verify the installed KEDA version"},
+		{"missing label", "Verify the installed KEDA version"}, {"digest only", "Verify the installed KEDA version"},
+		{"missing both", "Verify the installed KEDA version"}, {"other registry", "Verify the installed KEDA version"},
+		{"copied label", "Verify the installed KEDA version"}, {"distinct label", ""},
+		{"operator rollout", "Verify the installed KEDA version"}, {"moving tag", "Verify the installed KEDA version"},
 		{"healthy", ""}, {"list mode", ""}, {"previous list", "Generated settings differ from the owner"}, {"denied", "Raw trigger read is denied"}, {"stale", "Raw trigger reading is stale or invalid"},
 		{"scaler error", "Trigger reports scaler errors"}, {"fallback", "Controller is unhealthy, paused or in fallback"},
 		{"standalone", "Missing or competing autoscaler owner"}, {"second writer", "Missing or competing autoscaler owner"}, {"another owner", "Multiple ScaledObjects target this workload"},
@@ -49,33 +51,35 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 				}
 			}
 			var h controller
-			h.Metadata = meta{Name: so.Status.HpaName, UID: "hpa", OwnerReferences: []ownerRef{{APIVersion: "keda.sh/v1alpha1", Kind: "ScaledObject", Name: owner, UID: "so", Controller: true}}, Labels: map[string]string{"app.kubernetes.io/managed-by": "keda-operator", "app.kubernetes.io/version": "v2.21.0-3"}}
+			h.Metadata = meta{Name: so.Status.HpaName, UID: "hpa", OwnerReferences: []ownerRef{{APIVersion: "keda.sh/v1alpha1", Kind: "ScaledObject", Name: owner, UID: "so", Controller: true}}, Labels: map[string]string{"app.kubernetes.io/managed-by": "keda-operator", "app.kubernetes.io/version": version}}
 			h.Spec.ScaleTargetRef = ref{APIVersion: "apps/v1", Kind: "Deployment", Name: owner}
-			image := "ghcr.io/kedify/keda-operator:v2.21.0-3"
+			const repo = "ghcr.io/kedify/keda-operator"
+			image := repo + ":" + version
 			ready := "1"
 			switch tc.name {
-			case "chart", "chart with digest", "operator rollout", "chart HTTP":
-				image = "ghcr.io/kedify/keda-operator:v2.21.2-0"
-				h.Metadata.Labels["app.kubernetes.io/version"] = "v2.21.2-0"
-				if tc.name == "chart with digest" {
-					image += "@sha256:" + strings.Repeat("a", 64)
+			case "tag with digest":
+				image += "@sha256:" + strings.Repeat("a", 64)
+			case "mixed builds":
+				image = repo + ":v2.18.2-2"
+			case "missing label":
+				delete(h.Metadata.Labels, "app.kubernetes.io/version")
+			case "digest only", "missing both":
+				image = repo + "@sha256:" + strings.Repeat("a", 64)
+				if tc.name == "missing both" {
+					delete(h.Metadata.Labels, "app.kubernetes.io/version")
 				}
-				if tc.name == "operator rollout" {
-					ready = "0"
-				}
-				if tc.name == "chart HTTP" {
-					so.Spec.Triggers[0].Type = "kedify-http"
-				}
-			case "old HPA":
-				image = "ghcr.io/kedify/keda-operator:v2.21.2-0"
-			case "old operator":
-				h.Metadata.Labels["app.kubernetes.io/version"] = "v2.21.2-0"
-			case "unknown build":
-				image = "ghcr.io/kedify/keda-operator:v2.21.2-1"
-				h.Metadata.Labels["app.kubernetes.io/version"] = "v2.21.2-1"
 			case "other registry":
-				image = "example.invalid/keda-operator:v2.21.2-0"
-				h.Metadata.Labels["app.kubernetes.io/version"] = "v2.21.2-0"
+				image = "example.invalid/keda-operator:" + version
+			case "operator rollout":
+				ready = "0"
+			case "copied label":
+				so.Metadata.Labels = map[string]string{"app.kubernetes.io/version": version}
+			case "distinct label":
+				so.Metadata.Labels = map[string]string{"app.kubernetes.io/version": "workload-build"}
+				so.Metadata.Annotations = map[string]string{"scaledobject.keda.sh/hpa-excluded-labels": "app.kubernetes.io/version"}
+			case "moving tag":
+				image = repo + ":main"
+				h.Metadata.Labels["app.kubernetes.io/version"] = "main"
 			}
 			h.Spec.MinReplicas = pointer(1)
 			h.Spec.MaxReplicas = pointer(100)
@@ -187,7 +191,7 @@ func TestCollectorOwnershipAndFaults(t *testing.T) {
 			if err != nil || len(snaps) != 1 || snaps[0].Sample.Issue != tc.want {
 				t.Fatalf("got %+v, %v", snaps, err)
 			}
-			if strings.HasPrefix(tc.want, "Verify the installed") && (snaps[0].Config.OperatorUID != "" || snaps[0].Config.TargetUID != "") {
+			if tc.want == "Verify the installed KEDA version" && (snaps[0].Config.OperatorUID != "" || snaps[0].Config.TargetUID != "") {
 				t.Fatal("unverified operator identity leaked into evidence")
 			}
 			if tc.want == triggerErrorIssue {

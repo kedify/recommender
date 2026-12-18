@@ -6,7 +6,7 @@ import (
 )
 
 func genericInput() Input {
-	return Input{Config: Config{ControllerEvidence: true, Namespace: "insights-step2", Owner: "worker", OwnerUID: "owner", Generation: 1, OperatorUID: "op", ControllerKind: "HorizontalPodAutoscaler", ControllerUID: "hpa", Version: "v2.21.0-3", TargetUID: "deployment", Release: "2", Min: 2, Max: 6, PollSeconds: 2, CooldownSeconds: 10, TriggerCount: 1}}
+	return Input{Config: Config{ControllerEvidence: true, Namespace: "insights-step2", Owner: "worker", OwnerUID: "owner", Generation: 1, OperatorUID: "op", ControllerKind: "HorizontalPodAutoscaler", ControllerUID: "hpa", Version: "v2.27.4-8", TargetUID: "deployment", Release: "2", Min: 2, Max: 6, PollSeconds: 2, CooldownSeconds: 10, TriggerCount: 1}}
 }
 func controllerSample(at int64, active bool, last int64, desired, ready int) Sample {
 	return Sample{At: at * 1000, ReadStart: at * 1000, Active: pointer(active), LastActive: last * 1000, Desired: pointer(desired), Pods: pointer(desired), Ready: pointer(ready), ControllerDesired: pointer(desired)}
@@ -17,19 +17,15 @@ func TestReplicaBoundNeedsExplicitLimit(t *testing.T) {
 		min, ready  int
 		want        string
 	}{
-		{"chart", "TooManyReplicas", 2, 6, ReplicaCeiling},
-		{"unknown build", "TooManyReplicas", 2, 6, ControllerHealth},
+		{"missing version", "TooManyReplicas", 2, 6, ControllerHealth},
 		{"floor", "TooFewReplicas", 2, 2, ReplicaFloor}, {"idle floor", "TooFewReplicas", 2, 2, ""}, {"brief activity", "TooFewReplicas", 2, 2, ""}, {"cap", "TooManyReplicas", 2, 6, ReplicaCeiling}, {"stabilized ceiling", "TooManyReplicas", 2, 6, ""},
 		{"default HPA one", "TooFewReplicas", 0, 1, ""}, {"at cap alone", "", 2, 6, ""}, {"pinned", "TooManyReplicas", 6, 6, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := genericInput()
 			in.Config.Min = tc.min
-			if tc.name == "chart" {
-				in.Config.Version = "v2.21.2-0"
-			}
-			if tc.name == "unknown build" {
-				in.Config.Version = "v2.21.2-1"
+			if tc.name == "missing version" {
+				in.Config.Version = ""
 			}
 			for i := 100; i <= 400; i += 30 {
 				s := controllerSample(int64(i), true, int64(i), tc.ready, tc.ready)
